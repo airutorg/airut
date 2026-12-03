@@ -4,7 +4,7 @@
 # never picks up whatever the tag points at that day). Dependency updates
 # refresh the digest (uv run python -m scripts.check_image_pins --fix). The
 # server config's network.proxy_base_image replaces the image via this argument.
-ARG BASE_IMAGE=docker.io/library/python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
+ARG BASE_IMAGE=docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 FROM ${BASE_IMAGE}
 
 # Install dependencies first — this layer is cached unless
