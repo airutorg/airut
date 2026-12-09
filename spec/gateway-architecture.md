@@ -891,7 +891,11 @@ thread pool.
   acquires. `stop()` records its entry before taking any lock, so a signal that
   lands inside `stop()` returns at once. After boot, the main thread idles by
   acquiring a plain lock that `stop()` releases, rather than waiting on the
-  shutdown event, whose internal lock `stop()` takes to set it.
+  shutdown event, whose internal lock `stop()` takes to set it. The acquire
+  times out periodically (sub-second) and retries: the kernel may deliver a
+  process-directed signal to any thread (in practice, often while other threads
+  are spawning subprocesses), and CPython then only flags it until the main
+  thread next runs bytecode, so an untimed acquire would never run the handler.
 - **Submission**: Every task's work (incoming message, drained follow-up,
   scheduled run) goes through `GatewayService.submit_task()`, which submits to
   the `WorkerPool`. The pool owns the executor, the futures tracked for the

@@ -6,8 +6,10 @@
 """Tests for gateway module (GatewayService orchestration)."""
 
 import os
+import signal
 import threading
 import time
+import types
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
@@ -15,7 +17,7 @@ import pytest
 
 from airut.gateway.channel import ParsedMessage, TaskPhase
 from airut.gateway.service import GatewayService, main
-from airut.gateway.service.gateway import PendingMessage
+from airut.gateway.service.gateway import _IDLE_WAKE_SECONDS, PendingMessage
 from airut.gateway.service.worker_pool import WorkerPool
 
 from .conftest import (
@@ -954,7 +956,9 @@ class TestStartStop:
         svc._shutdown_event = SignalDuringWait()
         latch = svc._shutdown_latch
 
-        def signal_during_acquire() -> bool:
+        def signal_during_acquire(
+            blocking: bool = True, timeout: float = -1
+        ) -> bool:
             svc.stop()  # The signal handler runs inside acquire().
             # Non-blocking: a regression must fail, not hang.
             acquired = latch.acquire(blocking=False)
@@ -1104,8 +1108,8 @@ class TestStartStop:
     ) -> None:
         """stop() from another thread wakes the idle main thread at once.
 
-        Verifies that the main thread blocks on the shutdown latch
-        rather than sleeping in intervals.
+        Verifies that releasing the shutdown latch wakes the main thread
+        rather than it noticing only at its next periodic wake.
         """
         svc, handler = make_service(email_config, tmp_path)
         update_global(svc, dashboard_enabled=False)
@@ -1118,8 +1122,79 @@ class TestStartStop:
         svc.start()
         elapsed = time.monotonic() - start_time
 
-        # Should complete in well under 1 second (the old sleep interval)
-        assert elapsed < 0.5
+        # A periodic wake would take at least _IDLE_WAKE_SECONDS.
+        assert elapsed < _IDLE_WAKE_SECONDS
+
+    def test_signal_delivered_to_other_thread_wakes_idle_main_thread(
+        self, email_config, tmp_path: Path
+    ) -> None:
+        """A shutdown signal received by a non-main thread still stops.
+
+        The kernel may deliver a process-directed SIGTERM to any thread
+        that does not block it, and does so in practice while other
+        threads are spawning subprocesses.  CPython then only flags the
+        signal; the Python handler runs once the main thread next
+        executes bytecode.  A main thread blocked in an untimed
+        ``acquire()`` is never woken, so shutdown would hang.
+        """
+        svc, _ = make_service(email_config, tmp_path)
+        update_global(svc, dashboard_enabled=False)
+        main_ident = threading.get_ident()
+        handled = threading.Event()
+        idle = threading.Event()
+        handled_unaided = False
+
+        def handler(signum: int, frame: types.FrameType | None) -> None:
+            handled.set()
+            svc.stop()
+
+        class IdleLatch:
+            """Delegates to the real latch, flagging the main thread idle."""
+
+            def __init__(self, lock: threading.Lock) -> None:
+                self._lock = lock
+
+            def acquire(
+                self, blocking: bool = True, timeout: float = -1
+            ) -> bool:
+                idle.set()
+                return self._lock.acquire(blocking, timeout)
+
+            def release(self) -> None:
+                self._lock.release()
+
+        def deliver_to_this_thread() -> None:
+            nonlocal handled_unaided
+            if not idle.wait(timeout=5):
+                # start() is not idling on the latch; stop it so the
+                # test fails rather than hangs.
+                svc.stop()
+                return
+            # Let the main thread block inside acquire().  Signalled any
+            # earlier, it would run the handler before blocking and the
+            # test would pass even with an untimed acquire().
+            time.sleep(0.2)
+            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+            handled_unaided = handled.wait(timeout=5)
+            if not handled_unaided:
+                # Wake the main thread so a regression fails, not hangs.
+                signal.pthread_kill(main_ident, signal.SIGTERM)
+
+        svc._shutdown_latch = IdleLatch(svc._shutdown_latch)
+        previous = signal.signal(signal.SIGTERM, handler)
+        sender = threading.Thread(target=deliver_to_this_thread, daemon=True)
+        try:
+            sender.start()
+            svc.start()
+        finally:
+            # The sender's waits are bounded.  Join before restoring the
+            # handler so it never signals itself with the default
+            # SIGTERM action, which would kill the test process.
+            sender.join()
+            signal.signal(signal.SIGTERM, previous)
+
+        assert handled_unaided, "SIGTERM on another thread did not stop"
+        svc.sandbox.shutdown.assert_called_once()
 
     def test_stop_during_boot_does_not_orphan_listeners(
         self, email_config, tmp_path: Path
