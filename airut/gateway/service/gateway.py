@@ -82,6 +82,17 @@ from airut.version import GitVersionInfo, get_git_version_info
 
 logger = logging.getLogger(__name__)
 
+#: How often start()'s idle main thread wakes to run pending signal
+#: handlers.  CPython runs Python signal handlers only on the main
+#: thread, but the kernel may deliver a process-directed signal
+#: (SIGTERM, SIGINT, SIGHUP) to any thread that does not block it -- in
+#: practice, often while other threads are spawning subprocesses.
+#: CPython's C-level handler then only flags the signal, and a main
+#: thread blocked in an untimed ``acquire()`` never wakes to run the
+#: Python handler: a SIGTERM shutdown would hang until SIGKILL.  Waking
+#: periodically bounds the delay to this interval.
+_IDLE_WAKE_SECONDS = 0.5
+
 
 def _build_channel_infos(
     config: RepoServerConfig,
@@ -238,7 +249,8 @@ class GatewayService:
         # event, which takes the event's internal lock.  wait() holds
         # that lock for a moment as it begins, so a signal landing then
         # would deadlock.  A thread blocked acquiring a plain lock holds
-        # no lock, and the handler runs inside acquire().
+        # no lock, and the handler runs inside acquire() or between its
+        # timed retries (see _IDLE_WAKE_SECONDS).
         self._shutdown_latch = threading.Lock()
         self._shutdown_latch.acquire()
 
@@ -425,9 +437,11 @@ class GatewayService:
                 self.dashboard.stop()
             return
 
-        # Block main thread until stop() releases the latch
+        # Block main thread until stop() releases the latch, waking
+        # periodically so signal handlers run (see _IDLE_WAKE_SECONDS).
         try:
-            self._shutdown_latch.acquire()
+            while not self._shutdown_latch.acquire(timeout=_IDLE_WAKE_SECONDS):
+                pass
         except KeyboardInterrupt:
             logger.info("Interrupted by user")
 
