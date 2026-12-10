@@ -146,6 +146,9 @@ url_prefixes:
   - host: api.github.com
     path: /advisories*
     methods: [GET]
+  - host: api.osv.dev
+    path: /v1/query
+    methods: [POST]
   - host: api.github.com
     path: /repos/bigskysoftware/htmx*
     methods: [GET]
