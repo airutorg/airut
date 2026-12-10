@@ -71,305 +71,180 @@ class TestParseVersion:
         assert check_vendor_security._parse_version("abc") is None
 
 
-class TestVersionInRange:
-    """Tests for _version_in_range."""
-
-    def test_simple_less_than(self) -> None:
-        """Matches simple less-than range."""
-        assert check_vendor_security._version_in_range("2.0.4", "< 2.0.5")
-        assert not check_vendor_security._version_in_range("2.0.5", "< 2.0.5")
-
-    def test_compound_range(self) -> None:
-        """Matches compound range with >= and <."""
-        assert check_vendor_security._version_in_range(
-            "2.0.4", ">= 2.0.0, < 2.0.5"
-        )
-        assert not check_vendor_security._version_in_range(
-            "1.9.0", ">= 2.0.0, < 2.0.5"
-        )
-        assert not check_vendor_security._version_in_range(
-            "2.0.5", ">= 2.0.0, < 2.0.5"
-        )
-
-    def test_empty_range(self) -> None:
-        """Returns False for empty range."""
-        assert not check_vendor_security._version_in_range("2.0.8", "")
-
-    def test_gte_only(self) -> None:
-        """Matches >= range."""
-        assert check_vendor_security._version_in_range("2.0.8", ">= 2.0.0")
-        assert not check_vendor_security._version_in_range("1.9.9", ">= 2.0.0")
-
-    def test_trailing_comma_in_range(self) -> None:
-        """Handles trailing comma creating empty condition."""
-        assert check_vendor_security._version_in_range("2.0.4", "< 2.0.5,")
-
-    def test_invalid_version(self) -> None:
-        """Returns False for non-parseable version."""
-        assert not check_vendor_security._version_in_range("abc", "< 2.0.5")
-
-
-class TestCheckCondition:
-    """Tests for _check_condition."""
-
-    def test_greater_than(self) -> None:
-        """Tests > operator."""
-        assert check_vendor_security._check_condition((2, 0, 8), "> 2.0.7")
-        assert not check_vendor_security._check_condition((2, 0, 8), "> 2.0.8")
-
-    def test_less_than_or_equal(self) -> None:
-        """Tests <= operator."""
-        assert check_vendor_security._check_condition((2, 0, 8), "<= 2.0.8")
-        assert not check_vendor_security._check_condition((2, 0, 9), "<= 2.0.8")
-
-    def test_equal(self) -> None:
-        """Tests = operator."""
-        assert check_vendor_security._check_condition((2, 0, 8), "= 2.0.8")
-        assert not check_vendor_security._check_condition((2, 0, 9), "= 2.0.8")
-
-    def test_not_equal(self) -> None:
-        """Tests != operator."""
-        assert check_vendor_security._check_condition((2, 0, 9), "!= 2.0.8")
-        assert not check_vendor_security._check_condition((2, 0, 8), "!= 2.0.8")
-
-    def test_invalid_target(self) -> None:
-        """Returns False for invalid target version."""
-        assert not check_vendor_security._check_condition((2, 0, 8), "> abc")
-
-    def test_no_operator_match(self) -> None:
-        """Returns False when no operator matches."""
-        assert not check_vendor_security._check_condition((2, 0, 8), "~2.0.8")
+def _osv_vuln(
+    vuln_id: str = "GHSA-test-1234-abcd",
+    severity: str | None = "HIGH",
+    **extra: object,
+) -> dict[str, object]:
+    """Build a minimal OSV vulnerability record."""
+    vuln: dict[str, object] = {"id": vuln_id, "summary": "XSS in htmx"}
+    if severity is not None:
+        vuln["database_specific"] = {"severity": severity}
+    vuln.update(extra)
+    return vuln
 
 
 class TestCheckAdvisories:
     """Tests for check_advisories."""
 
-    def test_returns_matching_advisories(self) -> None:
-        """Returns advisories that match the vendored version."""
-        api_response = [
+    def test_queries_osv_for_package_version(self) -> None:
+        """Queries OSV with the npm package name and vendored version."""
+        with patch(
+            "scripts.check_vendor_security._osv_query",
+            return_value={},
+        ) as mock_query:
+            result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
+
+        assert result == []
+        mock_query.assert_called_once_with(
             {
-                "ghsa_id": "GHSA-test-1234-abcd",
+                "package": {"name": "htmx.org", "ecosystem": "npm"},
+                "version": "2.0.8",
+            }
+        )
+
+    def test_returns_affecting_vulnerabilities(self) -> None:
+        """Returns every vulnerability OSV reports for the version."""
+        with patch(
+            "scripts.check_vendor_security._osv_query",
+            return_value={"vulns": [_osv_vuln()]},
+        ):
+            result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
+
+        assert result == [
+            {
+                "id": "GHSA-test-1234-abcd",
                 "severity": "high",
                 "summary": "XSS in htmx",
-                "html_url": "https://github.com/advisories/GHSA-test-1234-abcd",
-                "vulnerabilities": [
-                    {
-                        "package": {
-                            "name": "htmx.org",
-                            "ecosystem": "npm",
-                        },
-                        "vulnerable_version_range": ">= 2.0.0, < 2.0.9",
-                    }
-                ],
+                "url": "https://osv.dev/vulnerability/GHSA-test-1234-abcd",
             }
         ]
+
+    def test_severity_unknown_without_database_specific(self) -> None:
+        """Severity falls back to 'unknown' when no label is present."""
+        vulns = [
+            _osv_vuln("GHSA-a", severity=None),
+            _osv_vuln("GHSA-b", severity=None, database_specific="bad"),
+            _osv_vuln("GHSA-c", severity=""),
+        ]
         with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
+            "scripts.check_vendor_security._osv_query",
+            return_value={"vulns": vulns},
         ):
             result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
 
-        assert len(result) == 1
-        assert result[0]["ghsa_id"] == "GHSA-test-1234-abcd"
-        assert result[0]["severity"] == "high"
+        assert [r["severity"] for r in result] == ["unknown"] * 3
 
-    def test_skips_non_matching_version(self) -> None:
-        """Skips advisories that don't match the vendored version."""
-        api_response = [
-            {
-                "ghsa_id": "GHSA-old-0000-0000",
-                "severity": "medium",
-                "summary": "Old issue",
-                "html_url": "",
-                "vulnerabilities": [
-                    {
-                        "package": {
-                            "name": "htmx.org",
-                            "ecosystem": "npm",
-                        },
-                        "vulnerable_version_range": "< 1.0.0",
-                    }
-                ],
-            }
-        ]
+    def test_skips_withdrawn_vulnerabilities(self) -> None:
+        """Withdrawn advisories do not fail the check."""
         with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
+            "scripts.check_vendor_security._osv_query",
+            return_value={
+                "vulns": [_osv_vuln(withdrawn="2026-01-01T00:00:00Z")]
+            },
         ):
             result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
 
         assert result == []
 
-    def test_skips_different_package(self) -> None:
-        """Skips advisories for a different package."""
-        api_response = [
-            {
-                "ghsa_id": "GHSA-test-0000-0000",
-                "severity": "high",
-                "summary": "Issue",
-                "html_url": "",
-                "vulnerabilities": [
-                    {
-                        "package": {
-                            "name": "other-package",
-                            "ecosystem": "npm",
-                        },
-                        "vulnerable_version_range": ">= 2.0.0, < 3.0.0",
-                    }
-                ],
-            }
+    def test_follows_pagination(self) -> None:
+        """Fetches every page while OSV returns a next_page_token."""
+        pages = [
+            {"vulns": [_osv_vuln("GHSA-a")], "next_page_token": "tok"},
+            {"vulns": [_osv_vuln("GHSA-b")]},
         ]
         with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
-        ):
+            "scripts.check_vendor_security._osv_query",
+            side_effect=pages,
+        ) as mock_query:
             result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
 
-        assert result == []
+        assert [r["id"] for r in result] == ["GHSA-a", "GHSA-b"]
+        second_query = mock_query.call_args_list[1].args[0]
+        assert second_query["page_token"] == "tok"
+        assert second_query["version"] == "2.0.8"
 
-    def test_skips_different_ecosystem(self) -> None:
-        """Skips advisories for a different ecosystem."""
-        api_response = [
-            {
-                "ghsa_id": "GHSA-test-0000-0000",
-                "severity": "high",
-                "summary": "Issue",
-                "html_url": "",
-                "vulnerabilities": [
-                    {
-                        "package": {
-                            "name": "htmx.org",
-                            "ecosystem": "pip",
-                        },
-                        "vulnerable_version_range": ">= 2.0.0, < 3.0.0",
-                    }
-                ],
-            }
-        ]
-        with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
-        ):
-            result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
-
-        assert result == []
-
-    def test_raises_on_non_list_response(self) -> None:
-        """Raises ValueError for unexpected API response."""
+    def test_raises_on_non_list_vulns(self) -> None:
+        """Raises ValueError when vulns is not a list."""
         with (
             patch(
-                "scripts.check_vendor_security._github_get",
-                return_value={"message": "API rate limit exceeded"},
+                "scripts.check_vendor_security._osv_query",
+                return_value={"vulns": "bad"},
             ),
-            pytest.raises(ValueError, match="Unexpected advisory API response"),
+            pytest.raises(ValueError, match="Unexpected OSV vulns list"),
         ):
             check_vendor_security.check_advisories("htmx.org", "2.0.8")
 
-    def test_skips_non_dict_items(self) -> None:
-        """Skips non-dict items in advisory list."""
-        api_response = ["not a dict", 42, None]
-        with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
+    def test_raises_on_non_dict_vuln(self) -> None:
+        """Raises ValueError rather than silently skipping bad entries."""
+        with (
+            patch(
+                "scripts.check_vendor_security._osv_query",
+                return_value={"vulns": ["not a dict"]},
+            ),
+            pytest.raises(ValueError, match="Unexpected OSV vulnerability"),
         ):
-            result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
+            check_vendor_security.check_advisories("htmx.org", "2.0.8")
 
-        assert result == []
-
-    def test_skips_advisory_without_vulnerabilities_list(self) -> None:
-        """Skips advisories where vulnerabilities is not a list."""
-        api_response = [
-            {
-                "ghsa_id": "GHSA-test",
-                "vulnerabilities": "not a list",
-            }
-        ]
-        with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
+    def test_raises_on_vuln_without_id(self) -> None:
+        """A record without an id is malformed, not reported as unknown."""
+        with (
+            patch(
+                "scripts.check_vendor_security._osv_query",
+                return_value={"vulns": [{"summary": "no id"}]},
+            ),
+            pytest.raises(ValueError, match="without id"),
         ):
-            result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
+            check_vendor_security.check_advisories("htmx.org", "2.0.8")
 
-        assert result == []
-
-    def test_skips_non_dict_vulnerability(self) -> None:
-        """Skips non-dict items in vulnerabilities list."""
-        api_response = [
-            {
-                "ghsa_id": "GHSA-test",
-                "vulnerabilities": ["not a dict"],
-            }
-        ]
-        with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
+    def test_raises_when_pagination_does_not_end(self) -> None:
+        """Stops after a bounded number of pages and fails closed."""
+        with (
+            patch(
+                "scripts.check_vendor_security._osv_query",
+                return_value={"vulns": [], "next_page_token": "again"},
+            ) as mock_query,
+            pytest.raises(ValueError, match="more than 20 pages"),
         ):
-            result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
+            check_vendor_security.check_advisories("htmx.org", "2.0.8")
 
-        assert result == []
-
-    def test_skips_vulnerability_with_non_dict_package(self) -> None:
-        """Skips vulnerabilities where package is not a dict."""
-        api_response = [
-            {
-                "ghsa_id": "GHSA-test",
-                "vulnerabilities": [
-                    {"package": "not a dict"},
-                ],
-            }
-        ]
-        with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
-        ):
-            result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
-
-        assert result == []
-
-    def test_skips_non_string_version_range(self) -> None:
-        """Skips vulnerabilities with non-string version range."""
-        api_response = [
-            {
-                "ghsa_id": "GHSA-test",
-                "vulnerabilities": [
-                    {
-                        "package": {
-                            "name": "htmx.org",
-                            "ecosystem": "npm",
-                        },
-                        "vulnerable_version_range": 42,
-                    }
-                ],
-            }
-        ]
-        with patch(
-            "scripts.check_vendor_security._github_get",
-            return_value=api_response,
-        ):
-            result = check_vendor_security.check_advisories("htmx.org", "2.0.8")
-
-        assert result == []
+        assert mock_query.call_count == 20
 
 
-class TestGithubGet:
-    """Tests for _github_get."""
+class TestOsvQuery:
+    """Tests for _osv_query."""
 
-    def test_returns_parsed_json(self) -> None:
-        """Fetches and parses JSON from GitHub API."""
+    def test_posts_json_query(self) -> None:
+        """POSTs the payload as JSON and parses the response."""
         with patch(
             "scripts.check_vendor_security.urlopen_with_retry"
         ) as mock_open:
             mock_response = mock_open.return_value.__enter__.return_value
-            mock_response.read.return_value = b'{"key": "value"}'
-            result = check_vendor_security._github_get(
-                "https://api.github.com/test"
-            )
+            mock_response.read.return_value = b'{"vulns": []}'
+            result = check_vendor_security._osv_query({"version": "2.0.8"})
 
-        assert result == {"key": "value"}
+        assert result == {"vulns": []}
+        request = mock_open.call_args.args[0]
+        assert request.full_url == "https://api.osv.dev/v1/query"
+        assert request.get_method() == "POST"
+        assert request.data == b'{"version": "2.0.8"}'
+        assert request.get_header("Content-type") == "application/json"
+
+    def test_raises_on_non_dict_response(self) -> None:
+        """Raises ValueError when the response is not a JSON object."""
+        with (
+            patch(
+                "scripts.check_vendor_security.urlopen_with_retry"
+            ) as mock_open,
+            pytest.raises(ValueError, match="Unexpected OSV API response"),
+        ):
+            mock_response = mock_open.return_value.__enter__.return_value
+            mock_response.read.return_value = b"[]"
+            check_vendor_security._osv_query({})
 
     def test_retries_transient_failure(self) -> None:
         """A transient network failure is retried, not propagated."""
-        resp = _mock_cm_response(b'{"key": "value"}')
+        resp = _mock_cm_response(b"{}")
         with (
             patch(
                 "airut.http.urllib.request.urlopen",
@@ -377,11 +252,9 @@ class TestGithubGet:
             ),
             patch("airut.http.time.sleep"),
         ):
-            result = check_vendor_security._github_get(
-                "https://api.github.com/test"
-            )
+            result = check_vendor_security._osv_query({})
 
-        assert result == {"key": "value"}
+        assert result == {}
 
 
 class TestGetLatestVersion:
@@ -503,10 +376,10 @@ class TestMain:
         version_file.write_text("htmx 2.0.8\nhtmx-ext-sse 2.2.4\n")
 
         advisory = {
-            "ghsa_id": "GHSA-test-1234-abcd",
+            "id": "GHSA-test-1234-abcd",
             "severity": "high",
             "summary": "XSS vulnerability",
-            "html_url": "https://example.com",
+            "url": "https://osv.dev/vulnerability/GHSA-test-1234-abcd",
         }
 
         def mock_check(pkg: str, ver: str) -> list[dict[str, str]]:
@@ -535,6 +408,10 @@ class TestMain:
         captured = capsys.readouterr()
         assert "VULNERABLE" in captured.out
         assert "GHSA-test-1234-abcd" in captured.out
+        assert (
+            "Details: https://osv.dev/vulnerability/GHSA-test-1234-abcd"
+            in captured.out
+        )
 
     def test_warns_on_newer_version(
         self,
@@ -682,8 +559,6 @@ class TestMain:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Returns 1 when advisory check network request fails."""
-        from urllib.error import URLError
-
         version_file = tmp_path / "VERSION"
         version_file.write_text("htmx 2.0.8\nhtmx-ext-sse 2.2.4\n")
 
@@ -818,7 +693,7 @@ class TestMain:
             ),
             patch(
                 "scripts.check_vendor_security.check_advisories",
-                side_effect=ValueError("Unexpected advisory API response"),
+                side_effect=ValueError("Unexpected OSV API response"),
             ),
         ):
             result = check_vendor_security.main()

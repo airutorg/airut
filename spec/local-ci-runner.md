@@ -115,6 +115,15 @@ failure, never a real finding such as a reported vulnerability. A timeout of the
 step process itself is never retried — a step timeout is always treated as a
 bug, not a transient condition.
 
+The vendor security check looks up known vulnerabilities for the vendored
+frontend packages (`airut/dashboard/static/vendor/VERSION`) in the OSV database
+(`api.osv.dev`, which imports the GitHub Advisory Database for npm) and the
+latest release on the npm registry. Both lookups are unauthenticated; OSV is
+used instead of the GitHub advisory API because the latter allows only 60
+unauthenticated requests per hour per IP, which shared GitHub Actions runner IPs
+exhaust. The step fails if the vendored version has a known advisory or if
+either lookup cannot be completed; a newer release only prints a warning.
+
 #### `integration` group
 
 | Step              | Command                                                   |
