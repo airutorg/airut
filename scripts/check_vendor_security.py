@@ -6,8 +6,10 @@
 
 """Check vendored dependencies for known security vulnerabilities.
 
-Reads the VERSION file from the vendored htmx directory, queries the GitHub
-Advisory Database for known vulnerabilities, and checks for newer versions.
+Reads the VERSION file from the vendored htmx directory, queries the OSV
+vulnerability database (https://osv.dev) for known vulnerabilities affecting
+the vendored version, and checks for newer versions.  See
+spec/local-ci-runner.md for why OSV is used rather than the GitHub API.
 
 Fails CI if the vendored version has a known security advisory, or if any
 check (advisory lookup, latest version lookup) cannot be completed.  Transient
@@ -31,43 +33,53 @@ from scripts.update_vendor import VERSION_FILE, parse_version_file
 from airut.http import urlopen_with_retry
 
 
-# GitHub API for global security advisories (no auth required).
-# Uses the ``affects`` parameter to filter by ecosystem and package name.
-_ADVISORIES_URL = (
-    "https://api.github.com/advisories"
-    "?affects={ecosystem}:{package}&per_page=100"
-)
+# OSV query API: returns the vulnerabilities affecting one package version.
+_OSV_QUERY_URL = "https://api.osv.dev/v1/query"
 
-_GITHUB_HEADERS = {
-    "Accept": "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-}
+# Human-readable page for an OSV vulnerability ID.
+_OSV_VULN_URL = "https://osv.dev/vulnerability/{id}"
+
+# Upper bound on OSV result pages, so a misbehaving server that keeps
+# returning a next_page_token fails the check instead of looping forever.
+_OSV_MAX_PAGES = 20
 
 # Errors a lookup can raise once retries are exhausted: transport failures
 # (URLError, TimeoutError, ...), malformed responses, and invalid payloads.
 _LOOKUP_ERRORS = (OSError, http.client.HTTPException, ValueError)
 
 
-def _github_get(url: str) -> object:
-    """Make a GET request to the GitHub API.
+def _osv_query(payload: dict[str, object]) -> dict[str, object]:
+    """POST a query to the OSV API.
 
     Transient failures (connection errors, timeouts, 429/5xx) are
     retried with exponential backoff before the error propagates.
 
     Args:
-        url: The URL to fetch.
+        payload: The JSON query body.
 
     Returns:
-        Parsed JSON response.
+        Parsed JSON response object.
 
     Raises:
         OSError: If the request fails after retries are exhausted.
         http.client.HTTPException: If the response is malformed.
-        ValueError: If the response body is not valid JSON.
+        ValueError: If the response body is not a JSON object.
     """
-    request = Request(url, headers=_GITHUB_HEADERS)
+    request = Request(
+        _OSV_QUERY_URL,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
     with urlopen_with_retry(request, timeout=30) as response:
-        return json.loads(response.read())
+        data = json.loads(response.read())
+    if not isinstance(data, dict):
+        msg = "Unexpected OSV API response"
+        raise ValueError(msg)
+    return cast(dict[str, object], data)
 
 
 def check_advisories(
@@ -75,93 +87,81 @@ def check_advisories(
 ) -> list[dict[str, str]]:
     """Check if a vendored version has known security advisories.
 
+    OSV matches the version against each advisory's affected ranges
+    server-side, so every returned vulnerability affects the version.
+    Withdrawn advisories are ignored.
+
     Args:
         npm_package: The npm package name (e.g., "htmx.org").
         vendored_version: The vendored version string.
 
     Returns:
-        List of advisory dicts with 'ghsa_id', 'severity', and 'summary'.
+        List of advisory dicts with 'id', 'severity', 'summary', and
+        'url'.
 
     Raises:
         OSError: If the request fails after retries are exhausted.
         http.client.HTTPException: If the response is malformed.
-        ValueError: If the response is not a list of advisories.
+        ValueError: If the response does not have the expected shape or
+            pagination does not terminate.
     """
-    url = _ADVISORIES_URL.format(ecosystem="npm", package=npm_package)
-    advisories = _github_get(url)
-    if not isinstance(advisories, list):
-        msg = f"Unexpected advisory API response for {npm_package}"
-        raise ValueError(msg)
-
+    query: dict[str, object] = {
+        "package": {"name": npm_package, "ecosystem": "npm"},
+        "version": vendored_version,
+    }
     affected: list[dict[str, str]] = []
-    for item in advisories:
-        if not isinstance(item, dict):
-            continue
-        advisory = cast(dict[str, object], item)
-        vulns = advisory.get("vulnerabilities")
+    for _ in range(_OSV_MAX_PAGES):
+        response = _osv_query(query)
+        vulns = response.get("vulns", [])
         if not isinstance(vulns, list):
-            continue
-        for vuln_obj in vulns:
-            if not isinstance(vuln_obj, dict):
+            msg = f"Unexpected OSV vulns list for {npm_package}"
+            raise ValueError(msg)
+        for item in cast(list[object], vulns):
+            if not isinstance(item, dict):
+                msg = f"Unexpected OSV vulnerability entry for {npm_package}"
+                raise ValueError(msg)
+            vuln = cast(dict[str, object], item)
+            if vuln.get("withdrawn"):
                 continue
-            vuln = cast(dict[str, object], vuln_obj)
-            pkg = vuln.get("package")
-            if not isinstance(pkg, dict):
-                continue
-            pkg_info = cast(dict[str, object], pkg)
-            if pkg_info.get("name") != npm_package:
-                continue
-            if pkg_info.get("ecosystem") != "npm":
-                continue
-            vr = vuln.get("vulnerable_version_range", "")
-            if not isinstance(vr, str):
-                continue
-            if _version_in_range(vendored_version, vr):
-                ghsa_id = advisory.get("ghsa_id", "unknown")
-                severity = advisory.get("severity", "unknown")
-                summary = advisory.get("summary", "")
-                html_url = advisory.get("html_url", "")
-                affected.append(
-                    {
-                        "ghsa_id": str(ghsa_id),
-                        "severity": str(severity),
-                        "summary": str(summary),
-                        "html_url": str(html_url),
-                    }
-                )
-    return affected
+            vuln_id = vuln.get("id")
+            if not isinstance(vuln_id, str) or not vuln_id:
+                msg = f"OSV vulnerability without id for {npm_package}"
+                raise ValueError(msg)
+            affected.append(
+                {
+                    "id": vuln_id,
+                    "severity": _severity(vuln),
+                    "summary": str(vuln.get("summary", "")),
+                    "url": _OSV_VULN_URL.format(id=vuln_id),
+                }
+            )
+        page_token = response.get("next_page_token")
+        if not page_token:
+            return affected
+        query = {**query, "page_token": page_token}
+    msg = f"OSV returned more than {_OSV_MAX_PAGES} pages for {npm_package}"
+    raise ValueError(msg)
 
 
-def _version_in_range(version: str, range_spec: str) -> bool:
-    """Check if a version falls within a vulnerability range.
+def _severity(vuln: dict[str, object]) -> str:
+    """Return the advisory severity label of an OSV vulnerability.
 
-    Supports simple range formats used by GitHub advisories:
-    - ">= 1.0, < 2.0" — affected if version >= 1.0 AND < 2.0
-    - "< 2.0.5" — affected if version < 2.0.5
-    - ">= 1.0" — affected if version >= 1.0
+    GitHub advisories carry a qualitative label (e.g. ``MODERATE``) in
+    ``database_specific.severity``; the OSV schema itself only has CVSS
+    vectors.
 
     Args:
-        version: The version to check (e.g., "2.0.8").
-        range_spec: The vulnerability range (e.g., ">= 2.0.0, < 2.0.9").
+        vuln: An OSV vulnerability record.
 
     Returns:
-        True if the version is within the vulnerable range.
+        Lowercase severity label, or ``"unknown"`` if absent.
     """
-    if not range_spec:
-        return False
-
-    ver_tuple = _parse_version(version)
-    if ver_tuple is None:
-        return False
-
-    # Split on comma for compound ranges (all conditions must match)
-    conditions = [c.strip() for c in range_spec.split(",")]
-    for condition in conditions:
-        if not condition:
-            continue
-        if not _check_condition(ver_tuple, condition):
-            return False
-    return True
+    db_specific = vuln.get("database_specific")
+    if isinstance(db_specific, dict):
+        severity = cast(dict[str, object], db_specific).get("severity")
+        if isinstance(severity, str) and severity:
+            return severity.lower()
+    return "unknown"
 
 
 def _parse_version(version: str) -> tuple[int, ...] | None:
@@ -177,37 +177,6 @@ def _parse_version(version: str) -> tuple[int, ...] | None:
         return tuple(int(p) for p in version.split("."))
     except ValueError:
         return None
-
-
-def _check_condition(ver: tuple[int, ...], condition: str) -> bool:
-    """Check a single version condition.
-
-    Args:
-        ver: Parsed version tuple.
-        condition: A condition like ">= 2.0.0" or "< 2.0.9".
-
-    Returns:
-        True if the condition is satisfied (version IS in the range).
-    """
-    for op in (">=", "<=", "!=", ">", "<", "="):
-        if condition.startswith(op):
-            target_str = condition[len(op) :].strip()
-            target = _parse_version(target_str)
-            if target is None:
-                return False
-            if op == ">=":
-                return ver >= target
-            if op == "<=":
-                return ver <= target
-            if op == ">":
-                return ver > target
-            if op == "<":
-                return ver < target
-            if op == "=":
-                return ver == target
-            if op == "!=":
-                return ver != target
-    return False
 
 
 def get_latest_version(npm_package: str) -> str:
@@ -282,11 +251,10 @@ def main() -> int:
             for adv in advisories:
                 print(
                     f"VULNERABLE: {name} {version} — "
-                    f"{adv['ghsa_id']} ({adv['severity']}): "
+                    f"{adv['id']} ({adv['severity']}): "
                     f"{adv['summary']}"
                 )
-                if adv["html_url"]:
-                    print(f"  Details: {adv['html_url']}")
+                print(f"  Details: {adv['url']}")
 
         # Check for newer versions — must succeed or CI fails
         try:

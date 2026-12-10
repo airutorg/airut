@@ -142,10 +142,8 @@ url_prefixes:
     path: /repos/cloudflare/wrangler-action*
     methods: [GET]
 
-  # htmx vendored dependency — security advisory checks (CI) and downloads (update script)
-  - host: api.github.com
-    path: /advisories*
-    methods: [GET]
+  # htmx vendored dependency — security advisory checks via OSV (CI) and
+  # downloads (update script)
   - host: api.osv.dev
     path: /v1/query
     methods: [POST]
