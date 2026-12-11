@@ -391,7 +391,7 @@ def _create_slack_adapter_factory(
                     thread_store,
                     authorizer,
                     app=app,
-                    handler=cast("Any", slack_server.handler),
+                    handler_factory=lambda: cast("Any", slack_server.handler),
                 )
 
                 adapter = SlackChannelAdapter(

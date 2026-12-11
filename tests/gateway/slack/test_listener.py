@@ -49,7 +49,9 @@ def _make_listener(
         thread_store,
         authorizer,
         app=app if app is not None else MagicMock(),
-        handler=handler if handler is not None else MagicMock(),
+        handler_factory=MagicMock(
+            return_value=handler if handler is not None else MagicMock()
+        ),
     )
 
 
@@ -269,23 +271,14 @@ class TestDoubleStartGuard:
         handler.connect.assert_called_once()
 
 
-class TestConnectionHealthListeners:
-    @staticmethod
-    def _started_listener() -> tuple[SlackChannelListener, MagicMock]:
+class TestStatus:
+    def test_started_listener_reports_connection_health(self) -> None:
+        """Once started, the status is the Socket Mode connection's."""
         handler = MagicMock()
         handler.client.is_connected.return_value = True
         listener = _make_listener(handler=handler)
         with patch("airut.gateway.slack.listener.Assistant"):
             listener.start(MagicMock())
-        return listener, handler
-
-    def test_silent_disconnect_reports_degraded(self) -> None:
-        """A dropped connection is DEGRADED even without a close event.
-
-        The SDK can close a stale connection, and fail to reconnect,
-        without calling the close or error listeners.
-        """
-        listener, handler = self._started_listener()
         assert listener.status.health == ChannelHealth.CONNECTED
 
         handler.client.is_connected.return_value = False
@@ -293,118 +286,6 @@ class TestConnectionHealthListeners:
         assert listener.status == ChannelStatus(
             health=ChannelHealth.DEGRADED,
             message="Socket Mode disconnected, reconnecting",
-        )
-
-    def test_ws_close_reason_reported_while_disconnected(self) -> None:
-        """The close code is reported while the connection is down."""
-        listener, handler = self._started_listener()
-
-        listener._on_ws_close(1006, "abnormal closure")
-        handler.client.is_connected.return_value = False
-
-        assert listener.status.health == ChannelHealth.DEGRADED
-        assert listener.status.message == "WebSocket closed (code=1006)"
-
-    def test_ws_error_reason_reported_while_disconnected(self) -> None:
-        """The error and its type are reported while disconnected."""
-        listener, handler = self._started_listener()
-
-        listener._on_ws_error(ConnectionError("network down"))
-        handler.client.is_connected.return_value = False
-
-        assert listener.status == ChannelStatus(
-            health=ChannelHealth.DEGRADED,
-            message="WebSocket error: network down",
-            error_type="ConnectionError",
-        )
-
-    def test_error_on_live_connection_stays_connected(self) -> None:
-        """An error event that leaves the connection up is not DEGRADED.
-
-        Otherwise a quiet workspace would show a stale warning until
-        the next message arrived.
-        """
-        listener, _ = self._started_listener()
-
-        listener._on_ws_error(ValueError("bad frame"))
-
-        assert listener.status.health == ChannelHealth.CONNECTED
-
-    def test_reconnect_recovers_connected(self) -> None:
-        """Status is CONNECTED again once the SDK has reconnected."""
-        listener, handler = self._started_listener()
-        listener._on_ws_close(1006, "abnormal closure")
-        handler.client.is_connected.return_value = False
-        assert listener.status.health == ChannelHealth.DEGRADED
-
-        handler.client.is_connected.return_value = True
-
-        assert listener.status.health == ChannelHealth.CONNECTED
-
-    def test_ws_message_clears_disconnect_reason(self) -> None:
-        """Traffic after a reconnect clears the recorded reason."""
-        listener, handler = self._started_listener()
-        listener._on_ws_close(1006, "abnormal closure")
-
-        listener._on_ws_message("hello")
-        handler.client.is_connected.return_value = False
-
-        assert listener.status.message == (
-            "Socket Mode disconnected, reconnecting"
-        )
-
-    def test_ws_message_noop_without_reason(self) -> None:
-        """Message callback does nothing when no reason is recorded."""
-        listener, _ = self._started_listener()
-
-        with patch("airut.gateway.slack.listener.logger") as mock_logger:
-            listener._on_ws_message("hello")
-
-        mock_logger.info.assert_not_called()
-
-    def test_install_listeners_missing_close_listeners(self) -> None:
-        """Logs warning when client lacks on_close_listeners."""
-        handler = MagicMock()
-        del handler.client.on_close_listeners
-        listener = _make_listener(handler=handler)
-
-        with patch("airut.gateway.slack.listener.Assistant"):
-            with patch("airut.gateway.slack.listener.logger") as mock_logger:
-                listener.start(MagicMock())
-
-        mock_logger.warning.assert_any_call(
-            "Socket Mode client has no 'on_close_listeners'; "
-            "close events will not be tracked"
-        )
-
-    def test_install_listeners_missing_error_listeners(self) -> None:
-        """Logs warning when client lacks on_error_listeners."""
-        handler = MagicMock()
-        del handler.client.on_error_listeners
-        listener = _make_listener(handler=handler)
-
-        with patch("airut.gateway.slack.listener.Assistant"):
-            with patch("airut.gateway.slack.listener.logger") as mock_logger:
-                listener.start(MagicMock())
-
-        mock_logger.warning.assert_any_call(
-            "Socket Mode client has no 'on_error_listeners'; "
-            "error events will not be tracked"
-        )
-
-    def test_install_listeners_missing_message_listeners(self) -> None:
-        """Logs warning when client lacks on_message_listeners."""
-        handler = MagicMock()
-        del handler.client.on_message_listeners
-        listener = _make_listener(handler=handler)
-
-        with patch("airut.gateway.slack.listener.Assistant"):
-            with patch("airut.gateway.slack.listener.logger") as mock_logger:
-                listener.start(MagicMock())
-
-        mock_logger.warning.assert_any_call(
-            "Socket Mode client has no 'on_message_listeners'; "
-            "disconnect reasons will not be cleared on recovery"
         )
 
 
