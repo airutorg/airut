@@ -785,7 +785,10 @@ credentials.
 Socket Mode means the service initiates an outbound WebSocket connection to
 Slack's servers — compatible with Airut's typical deployment behind a firewall:
 no inbound HTTP endpoint, no public DNS, no TLS certificates needed. The Bolt
-SDK manages the WebSocket lifecycle including automatic reconnection.
+SDK manages the WebSocket lifecycle including automatic reconnection; the Socket
+Mode supervisor's session watchdog replaces the Socket Mode client when
+reconnecting does not produce a stable session (see
+[gateway-architecture.md](gateway-architecture.md#channel-failures)).
 
 ### Rate Limiting
 
