@@ -36,6 +36,10 @@ dev = [
     "mdformat-gfm>=1.0",
     "mdformat-ruff>=0.1",
     "mdformat-toc>=0.5",
+    # Trail of Bits' drop-in fork of orjson, which has unpatched advisories
+    # (PYSEC-2026-4403..4406). The orjson extra redirects `import orjson`
+    # (used by uv-secure) to meteorjson; tool.uv below drops upstream orjson.
+    "meteorjson[orjson]>=3.13",
     "pip-licenses>=5.0",
     "pytest>=9.0",
     "pytest-asyncio>=1.0",
@@ -55,6 +59,10 @@ airut-sandbox = "airut.sandbox_cli:main"
 Homepage = "https://airut.org"
 Repository = "https://github.com/airutorg/airut"
 Documentation = "https://github.com/airutorg/airut/tree/main/doc"
+
+[tool.uv]
+# Keep upstream orjson out of the lock; meteorjson[orjson] provides it.
+exclude-dependencies = ["orjson"]
 
 [tool.hatch.metadata.hooks.custom]
 path = "scripts/hatch_build.py"
