@@ -23,7 +23,7 @@ import pytest
 # mitmproxy release whose HttpLayer.get_connection was checked against the
 # patch.  Update only after re-checking connection_reuse.py as described in
 # workflows/dependency-updates.md.
-VERIFIED_MITMPROXY_VERSION = "12.3.1"
+VERIFIED_MITMPROXY_VERSION = "12.3.2"
 
 ADDRESS = ("api.example.com", 443)
 
