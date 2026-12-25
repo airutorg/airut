@@ -278,7 +278,8 @@ class FakeSocketModeHandler:
     ``on_error_listeners`` so the listener can install health
     listeners without errors, and whose ``is_connected()`` reflects
     ``connect()``/``close()`` since the listener derives its health
-    from it.
+    from it.  ``session_id()`` is fixed, so the listener's session
+    watchdog sees one stable session.
     """
 
     def __init__(self, app: App | None, app_token: str = "") -> None:
@@ -288,6 +289,7 @@ class FakeSocketModeHandler:
         self.client.on_close_listeners = []
         self.client.on_error_listeners = []
         self.client.is_connected = lambda: self._connected
+        self.client.session_id = lambda: "fake-session"
         self._connected = False
 
     def connect(self) -> None:

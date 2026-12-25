@@ -5,9 +5,10 @@
 
 """Slack channel listener implementing the ChannelListener protocol.
 
-Wraps the Bolt SDK's ``App`` and ``SocketModeHandler`` with Agents &
-AI Apps event handling, health tracking, and the ``ChannelListener``
-interface.
+Wraps the Bolt SDK's ``App`` with Agents & AI Apps event handling and
+the ``ChannelListener`` interface; the Socket Mode connection itself is
+supervised by
+:class:`~airut.gateway.slack.socket_supervisor.SocketModeSupervisor`.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from airut.gateway.channel import (
 )
 from airut.gateway.slack.authorizer import SlackAuthorizer
 from airut.gateway.slack.config import SlackChannelConfig
+from airut.gateway.slack.socket_supervisor import SocketModeSupervisor
 from airut.gateway.slack.thread_store import SlackThreadStore
 
 
@@ -54,13 +56,6 @@ _DEDUP_CAPACITY = 256
 #: :mod:`airut.gateway.slack.thread_history` so the listener and the replay
 #: stay in sync on what counts as content.
 CONTENT_SUBTYPES: frozenset[str] = frozenset({"file_share"})
-
-#: Status while Socket Mode is disconnected and no close or error event
-#: has said why.
-_DISCONNECTED = ChannelStatus(
-    health=ChannelHealth.DEGRADED,
-    message="Socket Mode disconnected, reconnecting",
-)
 
 
 def mentions_bot(text: str, bot_user_id: str | None) -> bool:
@@ -92,6 +87,9 @@ class SlackChannelListener(ChannelListener):
     and call the ``submit`` callback, which feeds into the same worker
     thread pool used by the email channel.
 
+    The Socket Mode connection, its health and its recovery are
+    delegated to a :class:`SocketModeSupervisor`.
+
     Args:
         config: Slack channel configuration.
         thread_store: Thread-to-conversation mapping, consulted on the
@@ -100,7 +98,8 @@ class SlackChannelListener(ChannelListener):
         authorizer: Authorizer, used here only to resolve the bot's own
             user ID for the ``@``-mention engagement check.
         app: Optional pre-built Bolt ``App`` (for testing).
-        handler: Optional pre-built ``SocketModeHandler`` (for testing).
+        handler_factory: Optional factory for ``SocketModeHandler``
+            instances (for testing); see :class:`SocketModeSupervisor`.
     """
 
     def __init__(
@@ -110,21 +109,19 @@ class SlackChannelListener(ChannelListener):
         authorizer: SlackAuthorizer,
         *,
         app: App | None = None,
-        handler: SocketModeHandler | None = None,
+        handler_factory: Callable[[], SocketModeHandler] | None = None,
     ) -> None:
         self._config = config
         self._thread_store = thread_store
         self._authorizer = authorizer
         self._app = app or App(token=config.bot_token)
-        self._handler = handler or SocketModeHandler(
-            self._app, config.app_token
+        self._socket = SocketModeSupervisor(
+            handler_factory
+            or (lambda: SocketModeHandler(self._app, config.app_token))
         )
         self._submit: Callable[[RawMessage[JsonDict]], bool] | None = None
         self._started = False
         self._stopped = False
-        # Why the connection last dropped, reported while disconnected;
-        # cleared once traffic flows again.
-        self._disconnect_status: ChannelStatus | None = None
         # Ordered set of recently-seen (channel, ts) keys for dedup.
         self._seen_events: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._dedup_lock = threading.Lock()
@@ -132,9 +129,9 @@ class SlackChannelListener(ChannelListener):
     def start(self, submit: Callable[[RawMessage[Any]], bool]) -> None:
         """Connect Socket Mode and start receiving events.
 
-        Registers event handlers, then calls ``handler.connect()``
-        which is non-blocking — it starts the WebSocket in a background
-        thread and returns immediately.
+        Registers event handlers, then starts the Socket Mode
+        supervisor, which opens the first session (the SDK runs it in
+        background threads) and starts its watchdog.
 
         Args:
             submit: Callback invoked with each ``RawMessage``.
@@ -151,103 +148,24 @@ class SlackChannelListener(ChannelListener):
                 "engagement is disabled until auth.test succeeds"
             )
         self._register_handlers()
-        self._install_connection_listeners()
-        self._handler.connect()
+        self._socket.start()
         self._started = True
         logger.info("Slack listener connected (Socket Mode)")
 
     def stop(self) -> None:
         """Disconnect Socket Mode and release resources."""
-        self._handler.close()
+        self._socket.stop()
         self._stopped = True
         logger.info("Slack listener stopped")
 
     @property
     def status(self) -> ChannelStatus:
-        """Current health of this listener.
-
-        Derived from the Socket Mode client's connection state rather
-        than from close/error events alone: the SDK can drop a stale
-        connection, and fail to reconnect, without firing either event,
-        and an error event does not always mean the connection was lost.
-        The SDK reconnects on its own, indefinitely.
-        """
+        """Current health of this listener (see ``SocketModeSupervisor``)."""
         if self._stopped:
             return ChannelStatus(health=ChannelHealth.FAILED, message="stopped")
         if not self._started:
             return ChannelStatus(health=ChannelHealth.STARTING)
-        if self._handler.client.is_connected():
-            return ChannelStatus(health=ChannelHealth.CONNECTED)
-        return self._disconnect_status or _DISCONNECTED
-
-    def _install_connection_listeners(self) -> None:
-        """Install close/error listeners on the Socket Mode client."""
-        client = self._handler.client
-        installed = 0
-
-        close_listeners = getattr(client, "on_close_listeners", None)
-        if close_listeners is not None:
-            close_listeners.append(self._on_ws_close)
-            installed += 1
-        else:
-            logger.warning(
-                "Socket Mode client has no 'on_close_listeners'; "
-                "close events will not be tracked"
-            )
-
-        error_listeners = getattr(client, "on_error_listeners", None)
-        if error_listeners is not None:
-            error_listeners.append(self._on_ws_error)
-            installed += 1
-        else:
-            logger.warning(
-                "Socket Mode client has no 'on_error_listeners'; "
-                "error events will not be tracked"
-            )
-
-        message_listeners = getattr(client, "on_message_listeners", None)
-        if message_listeners is not None:
-            message_listeners.append(self._on_ws_message)
-            installed += 1
-        else:
-            logger.warning(
-                "Socket Mode client has no 'on_message_listeners'; "
-                "disconnect reasons will not be cleared on recovery"
-            )
-
-        logger.debug("Installed %d connection health listener(s)", installed)
-
-    def _on_ws_close(self, code: int, reason: str | None) -> None:
-        """Handle WebSocket close — record why (the SDK reconnects)."""
-        self._disconnect_status = ChannelStatus(
-            health=ChannelHealth.DEGRADED,
-            message=f"WebSocket closed (code={code})",
-        )
-        logger.warning(
-            "Slack WebSocket closed: code=%d reason=%s", code, reason
-        )
-
-    def _on_ws_error(self, error: Exception) -> None:
-        """Handle WebSocket error — record it in case it drops the link."""
-        self._disconnect_status = ChannelStatus(
-            health=ChannelHealth.DEGRADED,
-            message=f"WebSocket error: {error}",
-            error_type=type(error).__name__,
-        )
-        logger.warning("Slack WebSocket error: %s", error)
-
-    def _on_ws_message(self, message: str) -> None:
-        """Handle WebSocket message — forget the last disconnect reason.
-
-        After a close/error, the Bolt SDK auto-reconnects.  The first
-        message received on the new connection proves connectivity is
-        restored, so a later disconnect is not reported with a stale
-        reason.
-        """
-        if self._disconnect_status is None:
-            return
-        self._disconnect_status = None
-        logger.info("Slack WebSocket recovered (message received)")
+        return self._socket.status
 
     def _register_handlers(self) -> None:
         """Register Agents & AI Apps event handlers on the Bolt app."""

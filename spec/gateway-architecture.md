@@ -169,10 +169,14 @@ a `-N` suffix instead.
 - **SlackChannelAdapter** — Implements `ChannelAdapter` for Slack. Owns all
   Slack sub-components (listener, authorizer, thread store) via `from_config()`
   factory.
-- **SlackChannelListener** — Implements `ChannelListener` for Slack. Wraps the
-  Bolt SDK's `SocketModeHandler` with connection health tracking (the Socket
-  Mode client's connection state, with the reason from close/error listeners on
-  the underlying WebSocket).
+- **SlackChannelListener** — Implements `ChannelListener` for Slack. Registers
+  the Bolt event handlers and delegates the Socket Mode connection to
+  `SocketModeSupervisor`.
+- **SocketModeSupervisor** — Owns the Bolt SDK's `SocketModeHandler`: connection
+  health tracking (the Socket Mode client's connection state, with the reason
+  from close/error listeners on the underlying WebSocket) and a session watchdog
+  that replaces the handler when the SDK's reconnects never produce a stable
+  session (see [Channel Failures](#channel-failures)).
 - **SlackAuthorizer** — Authorization via workspace membership, user groups, or
   user IDs with TTL-cached API data.
 - **SlackThreadStore** — Thread-to-conversation mapping with atomic JSON
@@ -796,7 +800,21 @@ the message with arguments of any type, exception tracebacks, and stack traces.
 - **WebSocket disconnect**: Bolt SDK auto-reconnects indefinitely. The listener
   derives its health from the Socket Mode client's connection state (the SDK can
   drop a connection, and fail to restore it, without firing close or error
-  events), so it reports `DEGRADED` until reconnected
+  events), so it reports `DEGRADED` until reconnected. The last close or error
+  reason is kept until a session is stable (seen connected, as the same session,
+  on two consecutive watchdog checks 5 seconds apart), so a session that fails
+  right after it is established does not count as a recovery.
+- **Stuck reconnect loop**: The SDK can keep reconnecting without ever holding a
+  session (seen after a host stall: every new session failed right after its
+  first message, for hours, until the process restarted). A watchdog thread
+  (`SocketModeSupervisor`) counts consecutive checks without a stable session;
+  after 60 (5 minutes) it closes the Socket Mode client and connects a fresh
+  one, reporting `DEGRADED` with the reason. A replacement that cannot connect
+  (no WebSocket URL, e.g. while Slack is unreachable) has not started the SDK's
+  own reconnect loop, so the watchdog retries its connect every 6 checks (30
+  seconds). A second replacement without a stable session in between is logged
+  as an error. Counting checks rather than elapsed time keeps a host stall,
+  which delays a single check, from triggering a replacement.
 - **Slack API failure**: Log error, reply with error message in thread
 - **Rate limiting**: Handled by Slack SDK's built-in retry logic
 
