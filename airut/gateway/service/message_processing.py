@@ -25,6 +25,7 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from airut.allowlist import parse_allowlist_yaml
@@ -52,6 +53,7 @@ from airut.gateway.channel import (
 )
 from airut.gateway.config import ReplacementMap
 from airut.gateway.conversation import GitCloneError
+from airut.gateway.service.interruption import record_interrupted_reply
 from airut.gateway.service.outbox import finish_delivery, undelivered_note
 from airut.gateway.service.usage_stats import UsageStats
 from airut.sandbox import (
@@ -105,6 +107,13 @@ class SandboxTaskResult:
     """Conversation layout for outbox file access."""
 
     is_error: bool
+
+
+class TaskInterruptedError(Exception):
+    """The gateway is stopping and took a running task down with it.
+
+    The user is told after the next start (see ``interruption``).
+    """
 
 
 # ── Helpers ────────────────────────────────────────────────────────────
@@ -330,6 +339,30 @@ def _build_reply_summary(
     )
 
 
+def _raise_if_interrupted(
+    service: GatewayService,
+    result: ExecutionResult,
+    conversation_dir: Path,
+    conversation_id: str,
+) -> None:
+    """Raise if *result* is a failure caused by the gateway stopping.
+
+    Stopping kills running containers, which is indistinguishable from
+    them failing, so any failure meanwhile counts as an interruption.  A
+    task that hit its own time limit does not.  Records the interrupted
+    reply, so that the conversation can be resumed.
+
+    Raises:
+        TaskInterruptedError: If the task was interrupted.
+    """
+    if service.stopping and result.outcome not in (
+        Outcome.SUCCESS,
+        Outcome.TIMEOUT,
+    ):
+        record_interrupted_reply(conversation_dir, conversation_id)
+        raise TaskInterruptedError
+
+
 # ── Shared sandbox execution core ─────────────────────────────────────
 
 
@@ -386,6 +419,7 @@ def run_in_sandbox(
 
     Raises:
         GitCloneError: If workspace initialization fails.
+        TaskInterruptedError: If the gateway stopping ended the run.
     """
     repo_id = repo_handler.config.repo_id
     conv_mgr = repo_handler.conversation_manager
@@ -407,6 +441,7 @@ def run_in_sandbox(
             conversation_id,
         )
         service.tracker.set_conversation_id(task_id, conversation_id)
+        service.task_journal.set_conversation(task_id, conversation_id)
 
     # Register conversation-to-repo mapping
     assert conversation_id is not None
@@ -529,6 +564,7 @@ def run_in_sandbox(
     conversation_store.set_pending_request(conversation_id, prompt)
 
     task.event_log.start_new_reply()
+    service.task_journal.set_started(task_id)
 
     logger.info(
         "Repo '%s': executing Claude Code (model=%s, effort=%s)"
@@ -560,6 +596,8 @@ def run_in_sandbox(
         )
     finally:
         service.unregister_active_task(conversation_id)
+
+    _raise_if_interrupted(service, result, conversation_dir, conversation_id)
 
     # ── Unresumable session recovery ──
 
@@ -619,6 +657,10 @@ def run_in_sandbox(
             prompt = recovery_prompt
         finally:
             service.unregister_active_task(conversation_id)
+
+        _raise_if_interrupted(
+            service, result, conversation_dir, conversation_id
+        )
 
     # ── Build result ──
 
@@ -771,7 +813,8 @@ def process_message(
         adapter: Channel adapter for sending replies.
 
     Returns:
-        Tuple of (CompletionReason, conversation_id).
+        Tuple of (CompletionReason, conversation_id).  With
+        ``INTERRUPTED``, the user has not been told the outcome.
     """
     repo_id = repo_handler.config.repo_id
     conv_id = parsed.conversation_id
@@ -790,12 +833,14 @@ def process_message(
         # request, so an empty body is acceptable.
         if not parsed.subject:
             logger.warning("Repo '%s': empty message body", repo_id)
-            adapter.send_error(
+            delivered = adapter.send_error(
                 parsed,
                 None,
                 "Your message appears to be empty. "
                 "Please send a new message with instructions.",
             )
+            if not delivered and service.stopping:
+                return CompletionReason.INTERRUPTED, None
             return CompletionReason.EXECUTION_FAILED, None
 
     conversation_store: ConversationStore | None = None
@@ -831,6 +876,7 @@ def process_message(
             )
 
             service.tracker.set_conversation_id(task_id, conv_id)
+            service.task_journal.set_conversation(task_id, conv_id)
         else:
             logger.info(
                 "Repo '%s': resuming conversation %s",
@@ -978,7 +1024,11 @@ def process_message(
             )
             _deliver_reply(adapter, parsed, sandbox_result, usage_footer)
         elif sandbox_result.outcome == Outcome.TIMEOUT:
-            adapter.send_error(parsed, conv_id, sandbox_result.response_text)
+            delivered = adapter.send_error(
+                parsed, conv_id, sandbox_result.response_text
+            )
+            if not delivered and service.stopping:
+                return CompletionReason.INTERRUPTED, conv_id
             return CompletionReason.TIMEOUT, conv_id
         else:
             _deliver_reply(adapter, parsed, sandbox_result, "")
@@ -994,6 +1044,8 @@ def process_message(
         return CompletionReason.EXECUTION_FAILED, conv_id
 
     except GitCloneError as e:
+        if service.stopping:
+            return CompletionReason.INTERRUPTED, conv_id
         logger.exception(
             "Repo '%s': failed to initialize conversation: %s",
             repo_id,
@@ -1008,6 +1060,8 @@ def process_message(
         adapter.send_error(parsed, conv_id, error_msg)
         return CompletionReason.INTERNAL_ERROR, None
     except ClaudeBinaryError as e:
+        if service.stopping:
+            return CompletionReason.INTERRUPTED, conv_id
         logger.error(
             "Repo '%s': failed to fetch Claude binary: %s",
             repo_id,
@@ -1028,10 +1082,21 @@ def process_message(
             conv_id,
             e,
         )
+        if service.stopping:
+            # The network may be going down too.  The reply is recorded,
+            # so the notice after the next start can offer to continue.
+            return CompletionReason.INTERRUPTED, conv_id
         return CompletionReason.CHANNEL_ERROR, conv_id
     except Exception as e:
         if plan_streamer is not None:
             plan_streamer.finalize()
+        if service.stopping:
+            logger.info(
+                "Repo '%s': shutdown interrupted conversation %s",
+                repo_id,
+                conv_id,
+            )
+            return CompletionReason.INTERRUPTED, conv_id
         logger.exception(
             "Repo '%s': unexpected error processing message: %s",
             repo_id,

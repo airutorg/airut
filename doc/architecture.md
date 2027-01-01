@@ -264,10 +264,10 @@ The email channel (`gateway/email/`) implements `ChannelAdapter` as
 - **SenderAuthorizer** — Sender allowlist checking
 - **EmailResponder** — SMTP reply construction with threading headers
 
-**Email lifecycle:** Airut treats the IMAP inbox as a work queue. After
-processing a message (whether successful or not), it permanently deletes the
-message from the inbox. This is why each repository requires a dedicated email
-account — Airut will process and delete every message it finds.
+**Email lifecycle:** Airut treats the IMAP inbox as a work queue. Once it has
+recorded a message on disk, it permanently deletes the message from the inbox,
+whether processing it succeeds or not. This is why each repository requires a
+dedicated email account — Airut will process and delete every message it finds.
 
 **Email request flow** (channel-specific detail within the generic flow above):
 
@@ -276,6 +276,8 @@ IMAP inbox
     │
     ▼
 EmailListener (poll or IDLE)
+    │
+    ├──▶ Record message in the task journal, delete it from the IMAP inbox
     │
     ├──▶ SenderAuthenticator (DMARC, server's DKIM result)
     │
@@ -310,11 +312,6 @@ SMTP send
     ▼
 Gateway clears /outbox (files are sent once, not on every later turn),
 moving any it could not deliver to /storage/undelivered for the agent
-    │
-    ▼
-EmailListener
-    │
-    └──▶ Delete original message from IMAP inbox (expunge)
 ```
 
 See [email-setup.md](email-setup.md) for configuration and

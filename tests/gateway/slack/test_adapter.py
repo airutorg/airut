@@ -5,8 +5,10 @@
 
 """Tests for SlackChannelAdapter."""
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.error import URLError
 
 import pytest
 from slack_sdk import WebClient
@@ -726,18 +728,25 @@ class TestSendError:
             slack_thread_ts="ts1",
         )
 
-        adapter.send_error(parsed, "conv1", "Something broke")
+        assert adapter.send_error(parsed, "conv1", "Something broke")
 
         client.chat_postMessage.assert_called_once()
         call_kw = client.chat_postMessage.call_args[1]
         assert "Something broke" in call_kw["text"]
 
-    def test_api_failure_logged(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "error",
+        [
+            SlackApiError(
+                message="error",
+                response=MagicMock(status_code=500, data={}),
+            ),
+            URLError("unreachable"),
+        ],
+    )
+    def test_failure_logged(self, tmp_path: Path, error: Exception) -> None:
         adapter, client, _, _ = _make_adapter(tmp_path)
-        client.chat_postMessage.side_effect = SlackApiError(
-            message="error",
-            response=MagicMock(status_code=500, data={}),
-        )
+        client.chat_postMessage.side_effect = error
         parsed = SlackParsedMessage(
             sender="U123",
             body="body",
@@ -748,7 +757,7 @@ class TestSendError:
         )
 
         # Should not raise
-        adapter.send_error(parsed, "conv1", "error msg")
+        assert not adapter.send_error(parsed, "conv1", "error msg")
 
 
 class TestListenerProperty:
@@ -2485,3 +2494,79 @@ class TestResolverLazyBuild:
         first = adapter._get_resolver()
         second = adapter._get_resolver()
         assert first is second
+
+
+class TestInterruptionNotice:
+    """Notices sent after a restart, from what was saved before it."""
+
+    def test_raw_message_round_trip(self, tmp_path: Path) -> None:
+        adapter, *_ = _make_adapter(tmp_path)
+        message = _make_raw_message(text="Hello")
+        saved = json.loads(json.dumps(adapter.dump_raw(message)))
+        assert adapter.load_raw(saved) == message
+
+    def test_notice_posted_and_eyes_removed(self, tmp_path: Path) -> None:
+        adapter, client, *_ = _make_adapter(tmp_path)
+        parsed = SlackParsedMessage(
+            sender="U123",
+            body="secret request",
+            conversation_id="abc12345",
+            model_hint=None,
+            slack_channel_id="C1",
+            slack_thread_ts="1.0",
+            acknowledged_message_ts=["1.0", "2.0"],
+            is_channel=True,
+        )
+
+        saved = json.dumps(adapter.dump_reply_context(parsed))
+        assert "secret request" not in saved
+        restored = adapter.load_reply_context(json.loads(saved))
+        adapter.send_notice(restored, "abc12345", "Restarted.")
+
+        client.chat_postMessage.assert_called_once_with(
+            channel="C1", thread_ts="1.0", text="Restarted."
+        )
+        removed = [
+            (c.kwargs["timestamp"], c.kwargs["name"])
+            for c in client.reactions_remove.call_args_list
+        ]
+        assert removed == [("1.0", "eyes"), ("2.0", "eyes")]
+        client.reactions_add.assert_not_called()
+
+    def test_failure_is_raised(self, tmp_path: Path) -> None:
+        adapter, client, *_ = _make_adapter(tmp_path)
+        client.chat_postMessage.side_effect = SlackApiError("down", MagicMock())
+        parsed = SlackParsedMessage(
+            sender="U123",
+            body="",
+            conversation_id=None,
+            model_hint=None,
+            acknowledged_message_ts=["1.0"],
+        )
+        with pytest.raises(ChannelSendError):
+            adapter.send_notice(parsed, None, "Restarted.")
+        client.reactions_remove.assert_not_called()
+
+    def test_sent_even_if_reactions_fail(self, tmp_path: Path) -> None:
+        """An error would make the gateway post the notice again."""
+        adapter, client, *_ = _make_adapter(tmp_path)
+        client.reactions_remove.side_effect = URLError("unreachable")
+        parsed = SlackParsedMessage(
+            sender="U123",
+            body="",
+            conversation_id=None,
+            model_hint=None,
+            acknowledged_message_ts=["1.0"],
+        )
+        adapter.send_notice(parsed, None, "Restarted.")
+        client.reactions_remove.assert_called_once()
+
+    def test_wrong_message_type(self, tmp_path: Path) -> None:
+        adapter, *_ = _make_adapter(tmp_path)
+        with pytest.raises(TypeError):
+            adapter.send_notice(MagicMock(), None, "Restarted.")
+        with pytest.raises(TypeError):
+            adapter.dump_reply_context(MagicMock())
+
+    def test_channel_type(self, tmp_path: Path) -> None:
+        assert _make_adapter(tmp_path)[0].channel_type == "slack"

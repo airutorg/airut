@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
-import tempfile
 import threading
 from pathlib import Path
+
+from airut._files import write_durably
 
 
 logger = logging.getLogger(__name__)
@@ -57,17 +58,10 @@ class SlackThreadStore:
             logger.warning("Failed to load thread store %s: %s", self._path, e)
 
     def _save(self) -> None:
-        """Persist current mapping to disk atomically."""
+        """Persist current mapping to disk."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            fd, tmp = tempfile.mkstemp(dir=self._path.parent, suffix=".tmp")
-            try:
-                with open(fd, "w") as f:
-                    json.dump(self._data, f)
-                Path(tmp).replace(self._path)
-            except BaseException:
-                Path(tmp).unlink(missing_ok=True)
-                raise
+            write_durably(self._path, json.dumps(self._data))
         except OSError as e:
             logger.warning("Failed to save thread store %s: %s", self._path, e)
 

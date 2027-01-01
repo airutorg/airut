@@ -70,10 +70,12 @@ from airut.gateway.service.channel_health import (
     ChannelHealthMonitor,
     repo_health,
 )
+from airut.gateway.service.interruption import InterruptionNotifier
 from airut.gateway.service.message_processing import (
     process_message,
 )
 from airut.gateway.service.repo_handler import RepoHandler
+from airut.gateway.service.task_journal import TaskJournal, TaskRecord
 from airut.gateway.service.worker_pool import WorkerPool
 from airut.logging import configure_logging
 from airut.sandbox import AgentTask, ClaudeBinaryCache, Sandbox, SandboxConfig
@@ -266,7 +268,12 @@ class GatewayService:
         #
         # Lock ordering invariant (nested acquisition):
         #   _reload_lock → _pending_messages_lock → tracker._lock
+        #   _reload_lock → _pending_messages_lock → TaskJournal._lock
         #   _reload_lock → WorkerPool._lock
+        #
+        # The journal's lock is a leaf, held during disk writes.  The
+        # main thread takes it only in boot, before any other thread
+        # uses the journal; stop() never does.
         #
         # ``_pending_messages_lock`` and the tracker's internal
         # ``_lock`` must NEVER be held at the same time.  Code that
@@ -338,11 +345,18 @@ class GatewayService:
             binary_cache_dir,
         )
 
+        # Unfinished tasks on disk, and the notices for those the last
+        # shutdown or crash interrupted
+        self.task_journal = TaskJournal(get_state_dir() / "unfinished-tasks")
+
         # Scheduler (initialized after repo handlers, started during boot)
         self._scheduler: Scheduler | None = None
 
         # Initialize per-repo handlers (failures are recorded, not raised)
         self.repo_handlers: dict[str, RepoHandler] = {}
+        self._interruption_notifier = InterruptionNotifier(
+            self.task_journal, self.repo_handlers, self._shutdown_event
+        )
         self._init_errors: dict[
             str, tuple[str, str]
         ] = {}  # repo_id -> (type, msg)
@@ -367,6 +381,11 @@ class GatewayService:
             "Repos: %s",
             ", ".join(config.repos.keys()),
         )
+
+    @property
+    def stopping(self) -> bool:
+        """Whether shutdown has begun, so failing tasks are interrupted."""
+        return self._stopped
 
     def start(self, resilient: bool = False) -> None:
         """Start the service.
@@ -551,6 +570,11 @@ class GatewayService:
                 storage_dir=str(repo_config.storage_dir),
             )
 
+        # Recover interrupted tasks before listeners accept new ones
+        self._interruption_notifier.load()
+        for repo_id, repo_handler in self.repo_handlers.items():
+            self._interruption_notifier.recover_repo(repo_id, repo_handler)
+
         # Start all repo listeners, tracking success/failure
         started_count = 0
         for repo_id, repo_handler in self.repo_handlers.items():
@@ -629,6 +653,9 @@ class GatewayService:
         # Start scheduler after repos are live
         self._scheduler = Scheduler(self)
         self._scheduler.start()
+
+        for repo_id in self.repo_handlers:
+            self._interruption_notifier.send(repo_id)
 
         # Phase: ready
         boot = self._boot_store.get().value
@@ -716,6 +743,8 @@ class GatewayService:
             # Stop scheduler before executor pool shutdown
             if self._scheduler:
                 self._scheduler.stop()
+
+            self._interruption_notifier.stop()
 
             # Interrupt all listeners
             for repo_handler in self.repo_handlers.values():
@@ -1038,8 +1067,11 @@ class GatewayService:
         """
         try:
             handler = RepoHandler(repo_config, self)
+            # Left over if the repo failed to initialize at boot
+            self._interruption_notifier.recover_repo(repo_id, handler)
             handler.start_listener()
             self.repo_handlers[repo_id] = handler
+            self._interruption_notifier.send(repo_id)
 
             repo_state = _started_repo_state(repo_id, handler)
             if self._scheduler:
@@ -1385,7 +1417,8 @@ class GatewayService:
 
         Returns:
             True if message was submitted, False if the executor pool
-            is not running.
+            is not running.  The message stays in the task journal then,
+            so its sender is told after the next start.
         """
         task_id = uuid.uuid4().hex[:12]
         repo_id = repo_handler.config.repo_id
@@ -1400,6 +1433,14 @@ class GatewayService:
             task_id,
             initial_title,
             repo_id=repo_id,
+        )
+        self.task_journal.add(
+            TaskRecord(
+                task_id=task_id,
+                repo_id=repo_id,
+                channel=adapter.channel_type,
+                raw_message=adapter.dump_raw(raw_message),
+            )
         )
 
         future = self.submit_task(
@@ -1498,6 +1539,9 @@ class GatewayService:
             )
 
             conv_id = parsed.conversation_id
+            self.task_journal.set_authenticated(
+                task_id, adapter.dump_reply_context(parsed), conv_id
+            )
 
             # Coalesce messages for conversations that already have an
             # active task instead of queueing each separately.
@@ -1525,6 +1569,14 @@ class GatewayService:
                             # message into it and complete this task as
                             # COALESCED, linking back to the survivor.
                             existing.parsed.coalesce(parsed)
+                            self.task_journal.set_authenticated(
+                                existing.task_id,
+                                existing.adapter.dump_reply_context(
+                                    existing.parsed
+                                ),
+                                conv_id,
+                            )
+                            self.task_journal.remove(task_id)
                             self.tracker.update_task_display_title(
                                 existing.task_id,
                                 parsed.display_title or "(no subject)",
@@ -1584,11 +1636,16 @@ class GatewayService:
             else:
                 reason = CompletionReason.AUTH_FAILED
             detail = auth_err.reason
+            if self.stopping:
+                # The network may be going down too, which looks the same
+                # as a forgery.  Checked again after the next start.
+                reason = CompletionReason.INTERRUPTED
         except Exception:
             logger.exception("Error processing message (task %s)", task_id)
-            reason = CompletionReason.INTERNAL_ERROR
+            reason = self._failure_reason()
         finally:
             if not completed_elsewhere:
+                self._settle_journal(task_id, reason)
                 # complete_task acquires/releases the tracker lock;
                 # only then does _drain_pending acquire
                 # _pending_messages_lock.  This ordering is
@@ -1676,15 +1733,19 @@ class GatewayService:
                     drain_conv_id = final_conv_id
         except Exception:
             logger.exception("Error processing message (task %s)", task_id)
-            reason = CompletionReason.INTERNAL_ERROR
+            reason = self._failure_reason()
         finally:
+            self._settle_journal(task_id, reason)
             # complete_task acquires/releases the tracker lock; only
             # then does _drain_pending acquire _pending_messages_lock.
             # This ordering is load-bearing — see the invariant comment
             # on _pending_messages_lock above.
             self.tracker.complete_task(task_id, reason, detail)
-            # Drain any pending messages for this conversation.
-            if drain_conv_id:
+            # Drain any pending messages for this conversation.  Not
+            # after an interruption: the follow-up would only be cut off
+            # too, and stays in the journal instead.
+            interrupted = reason is CompletionReason.INTERRUPTED
+            if drain_conv_id and not interrupted:
                 self._drain_pending(drain_conv_id)
 
             # Check for deferred config reloads
@@ -1695,13 +1756,29 @@ class GatewayService:
             # Surface the terminal outcome so channels can swap their
             # in-flight acknowledgement (e.g. Slack :eyes: → :white_check_mark:
             # on success, :x: on failure).  Done after completion/drain so a
-            # slow channel API call never blocks them.
-            adapter.report_phase(
-                parsed,
-                TaskPhase.COMPLETED
-                if reason is CompletionReason.SUCCESS
-                else TaskPhase.FAILED,
-            )
+            # slow channel API call never blocks them.  An interrupted
+            # task has no outcome until the user is told of it.
+            if not interrupted:
+                adapter.report_phase(
+                    parsed,
+                    TaskPhase.COMPLETED
+                    if reason is CompletionReason.SUCCESS
+                    else TaskPhase.FAILED,
+                )
+
+    def _failure_reason(self) -> CompletionReason:
+        """Classify an unexpected error, which stopping may have caused."""
+        if self.stopping:
+            return CompletionReason.INTERRUPTED
+        return CompletionReason.INTERNAL_ERROR
+
+    def _settle_journal(self, task_id: str, reason: CompletionReason) -> None:
+        """Take a finished task out of the journal.
+
+        An interrupted one stays, to be dealt with at the next start.
+        """
+        if reason is not CompletionReason.INTERRUPTED:
+            self.task_journal.remove(task_id)
 
     def _process_pending_message(self, pending: PendingMessage) -> None:
         """Execute a previously-authenticated pending message.

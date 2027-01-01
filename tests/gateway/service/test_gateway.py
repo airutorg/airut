@@ -15,7 +15,11 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from airut.gateway.channel import ParsedMessage, TaskPhase
+from airut.gateway.channel import (
+    AuthenticationError,
+    ParsedMessage,
+    TaskPhase,
+)
 from airut.gateway.service import GatewayService, main
 from airut.gateway.service.gateway import _IDLE_WAKE_SECONDS, PendingMessage
 from airut.gateway.service.worker_pool import WorkerPool
@@ -179,7 +183,6 @@ class TestProcessMessageWorker:
     ) -> None:
         """When authenticate_and_parse raises, task is marked failed."""
         from airut.dashboard.tracker import CompletionReason
-        from airut.gateway.channel import AuthenticationError
 
         svc, handler = make_service(email_config, tmp_path)
         msg = make_message()
@@ -287,6 +290,123 @@ class TestProcessMessageWorker:
         svc.tracker.update_task_display_title.assert_called_with(
             "pending-1", "Second"
         )
+
+    def test_coalescing_updates_the_journal(
+        self, email_config, tmp_path: Path
+    ) -> None:
+        """One record, covering the whole burst, is left for the restart."""
+        svc, handler = make_service(email_config, tmp_path)
+        adapter = handler.adapters["email"]
+        survivor = MagicMock(conversation_id="aabb1122")
+        svc._pending_messages["aabb1122"] = PendingMessage(
+            parsed=survivor,
+            task_id="pending-1",
+            repo_handler=handler,
+            adapter=adapter,
+        )
+        adapter.authenticate_and_parse.return_value = MagicMock(
+            conversation_id="aabb1122"
+        )
+        svc.tracker.has_active_task.return_value = True
+
+        svc._process_message_worker(make_message(), "task-2", handler, adapter)
+
+        svc.task_journal.set_authenticated.assert_called_with(
+            "pending-1", adapter.dump_reply_context.return_value, "aabb1122"
+        )
+        adapter.dump_reply_context.assert_called_with(survivor)
+        svc.task_journal.remove.assert_called_once_with("task-2")
+
+    @pytest.mark.parametrize("stopping", [True, False])
+    def test_authentication_failing_while_stopping(
+        self, email_config, tmp_path: Path, stopping: bool
+    ) -> None:
+        """Without a network even a genuine message fails it."""
+        from airut.dashboard.tracker import CompletionReason
+
+        svc, handler = make_service(email_config, tmp_path)
+        adapter = handler.adapters["email"]
+        adapter.authenticate_and_parse.side_effect = AuthenticationError(
+            sender="user@example.com", reason="sender authentication failed"
+        )
+        svc._stopped = stopping
+
+        svc._process_message_worker(make_message(), "t1", handler, adapter)
+
+        svc.tracker.complete_task.assert_called_once_with(
+            "t1",
+            CompletionReason.INTERRUPTED
+            if stopping
+            else CompletionReason.AUTH_FAILED,
+            "sender authentication failed",
+        )
+        assert svc.task_journal.remove.called is not stopping
+
+    def test_message_arriving_after_shutdown_stays_in_journal(
+        self, email_config, tmp_path: Path
+    ) -> None:
+        svc, handler = make_service(email_config, tmp_path)
+        with patch.object(svc._pool, "submit", return_value=None):
+            assert not svc.submit_message(
+                make_message(), handler, handler.adapters["email"]
+            )
+        svc.task_journal.add.assert_called_once()
+        svc.task_journal.remove.assert_not_called()
+
+    def test_interrupted_tasks_are_recovered_before_new_ones_arrive(
+        self, email_config, tmp_path: Path
+    ) -> None:
+        """Else new tasks' records would pass for interrupted ones."""
+        svc, handler = make_service(email_config, tmp_path)
+        update_global(svc, dashboard_enabled=False)
+        interrupt_idle(svc)
+        steps = MagicMock()
+        svc._interruption_notifier = steps.notifier
+        handler.start_listener = steps.start_listener
+
+        with patch("airut.gateway.service.gateway.Scheduler", steps.scheduler):
+            svc.start()
+            svc.stop()
+
+        names = [c[0] for c in steps.mock_calls]
+        order = [
+            "notifier.load",
+            "notifier.recover_repo",
+            "start_listener",
+            "scheduler",
+            "notifier.send",
+            "notifier.stop",
+        ]
+        assert [n for n in names if n in order] == order
+        steps.notifier.send.assert_called_once_with("test")
+
+    def test_interrupted_task_has_no_outcome_yet(
+        self, email_config, tmp_path: Path
+    ) -> None:
+        """It stays in the journal, and its follow-up is not run."""
+        from airut.dashboard.tracker import CompletionReason
+
+        svc, handler = make_service(email_config, tmp_path)
+        adapter = handler.adapters["email"]
+        svc._stopped = True
+
+        with (
+            patch(
+                "airut.gateway.service.gateway.process_message",
+                side_effect=RuntimeError("killed"),
+            ),
+            patch.object(svc, "_drain_pending") as mock_drain,
+        ):
+            svc._execute_and_complete(
+                MagicMock(conversation_id="aabb1122"), "t1", handler, adapter
+            )
+
+        svc.tracker.complete_task.assert_called_once_with(
+            "t1", CompletionReason.INTERRUPTED, ""
+        )
+        svc.task_journal.remove.assert_not_called()
+        mock_drain.assert_not_called()
+        adapter.report_phase.assert_not_called()
 
     def test_unexpected_error_after_conv_id_drains_pending(
         self, email_config, tmp_path: Path
@@ -617,8 +737,6 @@ class TestProcessMessageWorker:
         '(authenticating)' and no sender recorded. The dashboard
         provided no visibility into who sent the rejected message.
         """
-        from airut.gateway.channel import AuthenticationError
-
         svc, handler = make_service(email_config, tmp_path)
         handler.adapters[
             "email"

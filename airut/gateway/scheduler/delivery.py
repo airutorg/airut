@@ -15,9 +15,13 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from airut._json_types import JsonDict
 from airut.conversation import list_outbox_files
 from airut.gateway.config import ScheduleConfig
-from airut.gateway.email.adapter import EmailChannelAdapter
+from airut.gateway.email.adapter import (
+    EmailChannelAdapter,
+    EmailParsedMessage,
+)
 from airut.gateway.service.message_processing import SandboxTaskResult
 from airut.gateway.service.outbox import finish_delivery
 
@@ -33,7 +37,7 @@ def deliver_result(
     schedule_name: str,
     config: ScheduleConfig,
     result: SandboxTaskResult,
-) -> None:
+) -> bool:
     """Deliver a scheduled task result via the configured channel.
 
     Looks up the adapter from ``repo_handler.adapters`` at delivery
@@ -45,6 +49,9 @@ def deliver_result(
         schedule_name: Name of the schedule.
         config: Schedule configuration.
         result: Sandbox execution result.
+
+    Returns:
+        Whether the result was delivered.  Failures are logged.
     """
     channel_type = config.deliver.channel
     adapter = repo_handler.adapters.get(channel_type)
@@ -56,17 +63,45 @@ def deliver_result(
             schedule_name,
             channel_type,
         )
-        return
+        return False
 
     if isinstance(adapter, EmailChannelAdapter):
-        _deliver_via_email(adapter, schedule_name, config, result)
-    else:
-        logger.error(
-            "Schedule '%s/%s': unsupported delivery channel type: %s",
-            repo_handler.config.repo_id,
-            schedule_name,
-            type(adapter).__name__,
+        return _deliver_via_email(adapter, schedule_name, config, result)
+    logger.error(
+        "Schedule '%s/%s': unsupported delivery channel type: %s",
+        repo_handler.config.repo_id,
+        schedule_name,
+        type(adapter).__name__,
+    )
+    return False
+
+
+def reply_context(
+    repo_handler: RepoHandler, schedule_name: str, config: ScheduleConfig
+) -> JsonDict | None:
+    """Return where to tell a schedule's recipient of an interrupted run.
+
+    Args:
+        repo_handler: Repo handler with channel adapters.
+        schedule_name: Name of the schedule.
+        config: Schedule configuration.
+
+    Returns:
+        A reply context for the delivery channel's adapter, or None if
+        results cannot be delivered either.
+    """
+    adapter = repo_handler.adapters.get(config.deliver.channel)
+    if not isinstance(adapter, EmailChannelAdapter):
+        return None
+    return adapter.dump_reply_context(
+        EmailParsedMessage(
+            sender=config.deliver.to,
+            body="",
+            conversation_id=None,
+            model_hint=None,
+            decoded_subject=config.subject or schedule_name,
         )
+    )
 
 
 def _deliver_via_email(
@@ -74,8 +109,12 @@ def _deliver_via_email(
     schedule_name: str,
     config: ScheduleConfig,
     result: SandboxTaskResult,
-) -> None:
-    """Deliver result via email adapter's ``send_new_message()``."""
+) -> bool:
+    """Deliver result via email adapter's ``send_new_message()``.
+
+    Returns:
+        Whether the email was sent.
+    """
     display_name = config.subject or schedule_name
     subject = f"[ID:{result.conversation_id}] {display_name}"
 
@@ -101,9 +140,11 @@ def _deliver_via_email(
             schedule_name,
             config.deliver.to,
         )
+        return True
     except Exception:
         logger.exception(
             "Schedule '%s': failed to deliver result to %s",
             schedule_name,
             config.deliver.to,
         )
+        return False

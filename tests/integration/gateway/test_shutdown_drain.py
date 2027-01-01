@@ -77,6 +77,7 @@ class TestSubmitMessageBeforePool:
         """
         from airut.dashboard.tracker import CompletionReason, TaskStatus
         from airut.gateway.channel import RawMessage
+        from airut.gateway.email.incoming import IncomingEmail
 
         service = integration_env.create_service()
         # Don't start the service — pool is None
@@ -84,7 +85,7 @@ class TestSubmitMessageBeforePool:
         # Create a minimal raw message
         raw = RawMessage(
             sender="user@test.local",
-            content=None,
+            content=IncomingEmail.parse(b"Subject: test\r\n\r\nHi"),
             display_title="test",
         )
 

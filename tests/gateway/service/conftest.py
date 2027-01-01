@@ -194,6 +194,9 @@ def make_service(
         "1.0.0",
     )
 
+    # Mock adapters produce nothing a real journal could write to disk.
+    svc.task_journal = MagicMock()
+
     handler = svc.repo_handlers["test"]
 
     # Apply repo-level overrides

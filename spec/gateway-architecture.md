@@ -69,7 +69,9 @@ protocol handling (email IMAP/SMTP, Slack Socket Mode, etc.) via types in
 - **`ChannelAdapter`** — `typing.Protocol` defining the interface between the
   core and channel implementations: `listener` property (a `ChannelListener`),
   `authenticate_and_parse()`, `save_attachments()`, `send_acknowledgment()`,
-  `send_reply()`, `send_error()`, `cleanup_conversations()`.
+  `send_reply()`, `send_error()`, `cleanup_conversations()`, and, for
+  [interrupted tasks](#interrupted-tasks), `send_notice()` with the `dump_*()`
+  and `load_*()` methods that carry messages across a restart.
 
 Each channel implements `ChannelAdapter` (e.g., `EmailChannelAdapter` in
 `gateway/email/adapter.py`, `SlackChannelAdapter` in
@@ -134,6 +136,9 @@ a `-N` suffix instead.
 - **GatewayService** — Orchestration, lifecycle management
 - **WorkerPool** — Shared executor for message processing and scheduled runs:
   submission, live resize on server reload, and the shutdown drain
+- **TaskJournal** — On-disk record of unfinished tasks
+- **InterruptionNotifier** — Tells users about tasks a restart interrupted (see
+  [Interrupted Tasks](#interrupted-tasks))
 - **RepoHandler** — Per-repo state: channel adapters dict, conversation manager.
   Delegates listener lifecycle to each adapter's `listener.start()` /
   `listener.stop()`. Has zero channel-specific imports. The `adapters` dict is
@@ -199,7 +204,7 @@ Tasks progress through a 5-state lifecycle tracked by `TaskTracker`:
                       │
                       ├──→ EXECUTING ──→ COMPLETED (SUCCESS / EXECUTION_FAILED /
                       │                              TIMEOUT / CHANNEL_ERROR /
-                      │                              INTERNAL_ERROR)
+                      │                              INTERNAL_ERROR / INTERRUPTED)
                       │
                       ▼  (conversation busy, no pending entry yet)
                    PENDING ──→ EXECUTING ──→ COMPLETED
@@ -221,6 +226,7 @@ Each task is assigned a `CompletionReason` when it reaches COMPLETED:
 | `CHANNEL_ERROR`    | Reply delivery failed (e.g. SMTP rate limit)                            |
 | `INTERNAL_ERROR`   | Unexpected exception (e.g. git clone)                                   |
 | `COALESCED`        | Message merged into an already-pending follow-up                        |
+| `INTERRUPTED`      | Cut off by the gateway stopping; the user is told after the next start  |
 
 ### Per-Conversation Message Queuing
 
@@ -387,6 +393,8 @@ Storage lives under the state directory (default `~/.local/state/airut/`; see
   summaries, model) **outside the workspace**. Owned by `ConversationStore`
   (`airut/conversation/`), written at state transitions only (not during
   streaming).
+- `conversation.json` is replaced atomically and flushed to disk, so a power cut
+  cannot lose the session IDs needed to resume.
 - `events.jsonl` stores raw streaming JSON events as an append-only
   newline-delimited log **outside the workspace**. Owned by `EventLog`
   (`airut/sandbox/`), written during streaming. Reply groups are separated by
@@ -788,7 +796,8 @@ the message with arguments of any type, exception tracebacks, and stack traces.
   disconnect instead, so a server that keeps failing IDLE is not hit with
   back-to-back logins; that backoff resets once an IDLE cycle completes or IDLE
   has run for a minute.
-- **SMTP send failure**: Log error, retry once, then mark conversation as failed
+- **SMTP send failure**: Log error, retry once, then mark conversation as
+  failed. A server that stops responding counts as a failure after two minutes.
 - **Parse error**: Reply "Could not parse your message. Please resend."
 
 **Slack:**
@@ -799,6 +808,60 @@ the message with arguments of any type, exception tracebacks, and stack traces.
   events), so it reports `DEGRADED` until reconnected
 - **Slack API failure**: Log error, reply with error message in thread
 - **Rate limiting**: Handled by Slack SDK's built-in retry logic
+
+### Interrupted Tasks
+
+A task can be cut off by a shutdown (including a deploy or update), a crash, or
+a power cut. The user is told **after the next start**, never while stopping:
+there may be no time then, and a crash leaves no chance.
+
+**Journal.** Every accepted message has a record in
+`<state dir>/unfinished-tasks/` from before it is queued until the user has been
+told its outcome, or telling them failed for another reason than a shutdown, so
+whatever is there at startup was interrupted. Records are flushed to disk. This
+covers messages in every state: queued for a worker, pending behind a busy
+conversation, and running. Scheduled runs are recorded from when Claude is about
+to run. An authenticated message's record holds only where to reply, not its
+body. A message not authenticated yet is stored as received, since its sender
+must be authenticated before anything is sent to them.
+
+Email is fetched without marking it read. Each message is then marked read,
+recorded, and deleted from the server, in that order. Messages not yet marked
+when the gateway stops are fetched again after the restart. Marking comes first
+so that a failing connection cannot make the same message run twice. The price
+is a brief gap: a message cut off between being marked and recorded stays on the
+server, read, and gets no answer.
+
+**While stopping**, failures are attributed to the shutdown, because a container
+killed by it looks the same as one that failed: the task ends as `INTERRUPTED`,
+nothing is sent, and its record stays. Tasks that succeed or reach their own
+time limit during the grace period reply as usual; if that reply cannot be
+delivered, the task counts as interrupted too. So does a message failing
+authentication while stopping, as the network may be gone; it is authenticated
+again after the next start.
+
+**At startup**, before any listener runs, each interrupted conversation is
+repaired: the unfinished reply is recorded with the session ID from
+`events.jsonl`, so that the next message resumes that session. This requires the
+session's transcript to exist, since resuming a session without one fails. A
+repo that fails to initialize is handled when a config reload adds it. Once the
+channels are up, each user gets one of two notices, as a reply in the same
+thread:
+
+- The agent had started and its session can be resumed: *"Airut was restarted
+  for maintenance while your task was running. Work so far is saved; reply to
+  continue."*
+- Otherwise, as no session has seen the message: *"Airut was restarted for
+  maintenance before it started on your message. Please send it again."*
+
+Messages stored as received are authenticated at this point, once their channel
+is connected; senders who fail get no answer, as usual. Interrupted messages are
+not run again automatically.
+
+Notices that cannot be sent are retried with exponential backoff (10 s doubling
+to 1 h), across restarts, until the record is a week old. A crash between
+sending a reply and removing its record can cause a superfluous notice; the
+opposite, silence, is what the journal exists to prevent.
 
 ### Channel Health
 
@@ -883,7 +946,8 @@ thread pool.
   terminated by that teardown. The grace period covers signals sent to the
   gateway process alone (as with the systemd unit's `KillMode=mixed`); Ctrl-C in
   a terminal signals the whole process group, including the `podman run`
-  clients, which forward it to the task containers.
+  clients, which forward it to the task containers. What does not finish is
+  handled as described under [Interrupted Tasks](#interrupted-tasks).
 - **Signal handling**: The `SIGINT`/`SIGTERM` handler calls `stop()` on the main
   thread, as does `main()`'s cleanup. A signal handler can run while the main
   thread holds a lock, and the locks are not re-entrant, so main-thread code

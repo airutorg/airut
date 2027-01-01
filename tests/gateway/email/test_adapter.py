@@ -5,6 +5,7 @@
 
 """Tests for EmailChannelAdapter."""
 
+import json
 import logging
 from dataclasses import replace
 from email.mime.multipart import MIMEMultipart
@@ -919,7 +920,7 @@ class TestSendError:
             decoded_subject="Test Subject",
         )
 
-        adapter.send_error(parsed, "conv1", "Something broke")
+        assert adapter.send_error(parsed, "conv1", "Something broke")
         responder.send_reply.assert_called_once()
         call_kw = responder.send_reply.call_args[1]
         assert call_kw["body"] == "Something broke"
@@ -958,7 +959,7 @@ class TestSendError:
         )
 
         # Should not raise
-        adapter.send_error(parsed, "conv1", "error msg")
+        assert not adapter.send_error(parsed, "conv1", "error msg")
 
 
 class TestStructuredMessageId:
@@ -1304,3 +1305,128 @@ class TestSendNewMessage:
         ]
         call_kw = responder.send_reply.call_args[1]
         assert "Could not attach 1 file(s): locked.bin" in call_kw["body"]
+
+
+class TestInterruptionNotice:
+    """Notices sent after a restart, from what was saved before it."""
+
+    @staticmethod
+    def _adapter() -> tuple[EmailChannelAdapter, MagicMock]:
+        responder = MagicMock()
+        adapter = EmailChannelAdapter(
+            config=_make_config(),
+            authenticator=MagicMock(),
+            authorizer=MagicMock(),
+            responder=responder,
+            repo_id="test",
+        )
+        return adapter, responder
+
+    def test_raw_message_survives_byte_for_byte(self) -> None:
+        adapter, _ = self._adapter()
+        raw = b"From: a@example.com\r\nSubject: \xff\r\n\r\n\x00\xfebody\r\n"
+        message = RawMessage(
+            sender="a@example.com",
+            content=IncomingEmail.parse(raw),
+            display_title="title",
+        )
+
+        saved = json.loads(json.dumps(adapter.dump_raw(message)))
+        restored = adapter.load_raw(saved)
+
+        assert restored.sender == "a@example.com"
+        assert restored.display_title == "title"
+        assert restored.content.raw == raw
+
+    def test_notice_replies_in_thread(self) -> None:
+        adapter, responder = self._adapter()
+        parsed = EmailParsedMessage(
+            sender="user@example.com",
+            body="secret request",
+            conversation_id="abc12345",
+            model_hint=None,
+            original_message_id="<m2@example.com>",
+            original_references=["<m1@example.com>"],
+            decoded_subject="Re: Hello",
+        )
+
+        saved = json.dumps(adapter.dump_reply_context(parsed))
+        assert "secret request" not in saved
+        restored = adapter.load_reply_context(json.loads(saved))
+        adapter.send_notice(restored, "abc12345", "Restarted.")
+
+        sent = responder.send_reply.call_args.kwargs
+        assert sent["to"] == "user@example.com"
+        assert sent["subject"] == "Re: [ID:abc12345] Hello"
+        assert sent["body"] == "Restarted."
+        assert sent["in_reply_to"] == "<m2@example.com>"
+        assert sent["references"] == ["<m1@example.com>", "<m2@example.com>"]
+        assert sent["message_id"].startswith("<airut.abc12345.")
+
+    def test_notice_without_conversation(self) -> None:
+        adapter, responder = self._adapter()
+        parsed = EmailParsedMessage(
+            sender="user@example.com",
+            body="",
+            conversation_id=None,
+            model_hint=None,
+            original_message_id="<m1@example.com>",
+            decoded_subject="Hello",
+        )
+
+        adapter.send_notice(parsed, None, "Restarted.")
+
+        sent = responder.send_reply.call_args.kwargs
+        assert sent["subject"] == "Re: Hello"
+        assert sent["message_id"] is None
+
+    def test_notice_of_scheduled_run_starts_a_thread(self) -> None:
+        adapter, responder = self._adapter()
+        parsed = EmailParsedMessage(
+            sender="user@example.com",
+            body="",
+            conversation_id=None,
+            model_hint=None,
+            decoded_subject="daily",
+        )
+
+        adapter.send_notice(parsed, "abc12345", "Restarted.")
+
+        sent = responder.send_reply.call_args.kwargs
+        assert sent["subject"] == "[ID:abc12345] daily"
+
+    def test_failure_is_raised(self) -> None:
+        adapter, responder = self._adapter()
+        responder.send_reply.side_effect = SMTPSendError("timed out")
+        parsed = EmailParsedMessage(
+            sender="user@example.com",
+            body="",
+            conversation_id=None,
+            model_hint=None,
+        )
+        with pytest.raises(ChannelSendError, match="timed out"):
+            adapter.send_notice(parsed, None, "Restarted.")
+
+    def test_channel_type(self) -> None:
+        assert self._adapter()[0].channel_type == "email"
+
+    def test_undecodable_message_id_can_be_saved(self) -> None:
+        authenticator = MagicMock()
+        authenticator.authenticate.return_value = "user@example.com"
+        email = IncomingEmail.parse(
+            b"To: bot@example.com\r\nMessage-ID: <\xff@example.com>\r\n\r\nHi"
+        )
+        authenticator.verified_headers.return_value = email.headers()
+        adapter = EmailChannelAdapter(
+            config=_make_config(),
+            authenticator=authenticator,
+            authorizer=MagicMock(),
+            responder=MagicMock(),
+            repo_id="test",
+        )
+
+        parsed = adapter.authenticate_and_parse(
+            RawMessage(sender="user@example.com", content=email)
+        )
+
+        json.dumps(adapter.dump_reply_context(parsed))

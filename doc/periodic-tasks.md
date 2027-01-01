@@ -141,7 +141,8 @@ or continue the analysis.
 
 If the task fails (timeout, container error), an error message is delivered with
 failure details. If delivery itself fails (SMTP error), the error is logged
-without retry.
+without retry. If Airut is restarted while the task is running, the recipient is
+told once it is back up, and can reply to continue the task.
 
 ## How It Works
 

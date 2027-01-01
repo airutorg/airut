@@ -5,6 +5,9 @@
 
 """Tests for message_processing module."""
 
+import dataclasses
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -22,6 +25,7 @@ from airut.gateway.channel import (
     UndeliveredFile,
 )
 from airut.gateway.config import RepoServerConfig
+from airut.gateway.conversation import GitCloneError
 from airut.gateway.service import build_recovery_prompt
 from airut.gateway.service.message_processing import (
     SandboxTaskResult,
@@ -2767,3 +2771,227 @@ class TestRunInSandbox:
 
         assert result.layout is not None
         assert result.layout.outbox is not None
+
+
+class TestInterruptedByShutdown:
+    """Failures while the gateway is stopping are not reported as errors."""
+
+    @staticmethod
+    @contextmanager
+    def _use_store(store: MagicMock) -> Generator[None]:
+        with patch(
+            "airut.gateway.service.message_processing.ConversationStore",
+            return_value=store,
+        ):
+            yield
+
+    def test_killed_container(
+        self, email_config: RepoServerConfig, tmp_path: Path
+    ) -> None:
+        svc, handler, mock_cs, adapter = TestProcessMessage()._setup_svc(
+            email_config, tmp_path
+        )
+
+        async def killed(*args: object, **kwargs: object) -> ExecutionResult:
+            svc._stopped = True
+            return dataclasses.replace(
+                _make_success_result(), outcome=Outcome.CONTAINER_FAILED
+            )
+
+        svc._mock_task.execute = killed
+        conversation_dir = (
+            handler.conversation_manager.get_conversation_dir.return_value
+        )
+        conversation_dir.mkdir(parents=True, exist_ok=True)
+
+        with self._use_store(mock_cs):
+            reason, _ = process_message(
+                svc, _make_parsed_message(), "task1", handler, adapter
+            )
+
+        assert reason is CompletionReason.INTERRUPTED
+        svc.task_journal.set_started.assert_called_once_with("task1")
+        adapter.send_reply.assert_not_called()
+        adapter.send_error.assert_not_called()
+
+    def test_finished_task_still_replies(
+        self, email_config: RepoServerConfig, tmp_path: Path
+    ) -> None:
+        svc, handler, mock_cs, adapter = TestProcessMessage()._setup_svc(
+            email_config, tmp_path
+        )
+        svc._stopped = True
+
+        with self._use_store(mock_cs):
+            reason, _ = process_message(
+                svc, _make_parsed_message(), "task1", handler, adapter
+            )
+
+        assert reason is CompletionReason.SUCCESS
+        adapter.send_reply.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "error", [GitCloneError("killed"), ClaudeBinaryError("killed")]
+    )
+    def test_failed_preparation(
+        self,
+        email_config: RepoServerConfig,
+        tmp_path: Path,
+        error: Exception,
+    ) -> None:
+        svc, handler, mock_cs, adapter = TestProcessMessage()._setup_svc(
+            email_config, tmp_path
+        )
+        svc._stopped = True
+        handler.conversation_manager.initialize_new.side_effect = error
+
+        with self._use_store(mock_cs):
+            reason, _ = process_message(
+                svc, _make_parsed_message(), "task1", handler, adapter
+            )
+
+        assert reason is CompletionReason.INTERRUPTED
+        adapter.send_error.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("stopping", "expected"),
+        [
+            (True, CompletionReason.INTERRUPTED),
+            (False, CompletionReason.CHANNEL_ERROR),
+        ],
+    )
+    def test_undelivered_reply(
+        self,
+        email_config: RepoServerConfig,
+        tmp_path: Path,
+        stopping: bool,
+        expected: CompletionReason,
+    ) -> None:
+        """The network may go down with the gateway."""
+        svc, handler, mock_cs, adapter = TestProcessMessage()._setup_svc(
+            email_config, tmp_path
+        )
+        svc._stopped = stopping
+        adapter.send_reply.side_effect = ChannelSendError("unreachable")
+
+        with self._use_store(mock_cs):
+            reason, _ = process_message(
+                svc, _make_parsed_message(), "task1", handler, adapter
+            )
+
+        assert reason is expected
+
+    @pytest.mark.parametrize(
+        ("stopping", "delivered", "expected"),
+        [
+            (True, True, CompletionReason.TIMEOUT),
+            (True, False, CompletionReason.INTERRUPTED),
+            (False, False, CompletionReason.TIMEOUT),
+        ],
+    )
+    def test_time_limit_reached(
+        self,
+        email_config: RepoServerConfig,
+        tmp_path: Path,
+        stopping: bool,
+        delivered: bool,
+        expected: CompletionReason,
+    ) -> None:
+        """It was not the shutdown that ended the task."""
+        svc, handler, mock_cs, adapter = TestProcessMessage()._setup_svc(
+            email_config, tmp_path
+        )
+        svc._stopped = stopping
+        svc._mock_task.execute = AsyncMock(
+            return_value=_make_failure_result(outcome=Outcome.TIMEOUT)
+        )
+        adapter.send_error.return_value = delivered
+
+        with self._use_store(mock_cs):
+            reason, _ = process_message(
+                svc, _make_parsed_message(), "task1", handler, adapter
+            )
+
+        assert reason is expected
+        adapter.send_error.assert_called_once()
+
+    def test_killed_during_recovery_run(
+        self, email_config: RepoServerConfig, tmp_path: Path
+    ) -> None:
+        """The retry with a fresh session is interrupted like any run."""
+        svc, handler, mock_cs, adapter = TestProcessMessage()._setup_svc(
+            email_config, tmp_path
+        )
+        manager = handler.conversation_manager
+        manager.exists.return_value = True
+        manager.resume_existing.return_value = tmp_path / "repo"
+        manager.get_conversation_dir.return_value.mkdir(
+            parents=True, exist_ok=True
+        )
+        mock_cs.get_session_id_for_resume.return_value = "old-session-id"
+        mock_cs.get_last_successful_response.return_value = "Previous work."
+
+        async def execute(
+            prompt: str, *, session_id: str | None, **kwargs: object
+        ) -> ExecutionResult:
+            if session_id:
+                return _make_failure_result(outcome=Outcome.SESSION_CORRUPTED)
+            svc._stopped = True
+            return _make_failure_result(outcome=Outcome.CONTAINER_FAILED)
+
+        svc._mock_task.execute = execute
+
+        with self._use_store(mock_cs):
+            reason, _ = process_message(
+                svc,
+                _make_parsed_message(conversation_id="aabb1122"),
+                "task1",
+                handler,
+                adapter,
+            )
+
+        assert reason is CompletionReason.INTERRUPTED
+        assert svc._stopped
+        adapter.send_reply.assert_not_called()
+        adapter.send_error.assert_not_called()
+
+    def test_scheduled_run_records_its_new_conversation(
+        self, email_config: RepoServerConfig, tmp_path: Path
+    ) -> None:
+        """Without it the run could not be continued after a restart."""
+        svc, handler, mock_cs, _ = TestProcessMessage()._setup_svc(
+            email_config, tmp_path
+        )
+
+        with self._use_store(mock_cs):
+            result = run_in_sandbox(
+                svc,
+                handler,
+                prompt="Report",
+                task_id="task1",
+                model="opus",
+                effort=None,
+            )
+
+        svc.task_journal.set_conversation.assert_called_once_with(
+            "task1", result.conversation_id
+        )
+
+    def test_undelivered_answer_to_empty_message(
+        self, email_config: RepoServerConfig, tmp_path: Path
+    ) -> None:
+        svc, handler, _, adapter = TestProcessMessage()._setup_svc(
+            email_config, tmp_path
+        )
+        svc._stopped = True
+        adapter.send_error.return_value = False
+
+        reason, _ = process_message(
+            svc,
+            _make_parsed_message(body="", subject=""),
+            "task1",
+            handler,
+            adapter,
+        )
+
+        assert reason is CompletionReason.INTERRUPTED

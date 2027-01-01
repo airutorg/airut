@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from airut.gateway.email.responder import (
+    _SMTP_TIMEOUT_SECONDS,
     EmailResponder,
     SMTPSendError,
     _extract_domain,
@@ -51,6 +52,7 @@ def test_send_reply_success(email_config):
         mock_smtp_class.assert_called_once_with(
             email_config.channels["email"].smtp.server,
             email_config.channels["email"].smtp.port,
+            timeout=_SMTP_TIMEOUT_SECONDS,
         )
         mock_server.starttls.assert_called_once()
         mock_server.login.assert_called_once_with(

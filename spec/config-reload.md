@@ -252,7 +252,8 @@ Extends the existing invariant documented in `gateway.py`:
 ```
 _reload_lock
   ├→ _pending_messages_lock
-  │    └→ tracker._lock
+  │    ├→ tracker._lock
+  │    └→ TaskJournal._lock
   └→ WorkerPool._lock
 ```
 
@@ -261,6 +262,9 @@ server reload takes it to swap in a new executor (`WorkerPool.resize()`), and
 `stop()` (or the boot re-stop path in `start()`) takes it alone, after setting
 `_stopped`, to detach the executor (`WorkerPool.shutdown()`). An executor is
 shut down only after it has been swapped out, outside the lock.
+
+`TaskJournal._lock` is a leaf too, held while a record is written to disk.
+Coalescing takes it under the pending-messages lock. `stop()` never takes it.
 
 The ordering applies to **nested acquisition** only — if you hold an outer lock,
 you may acquire an inner lock, but never the reverse.

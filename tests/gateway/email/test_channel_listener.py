@@ -1645,3 +1645,37 @@ class TestFullLifecycle:
         assert received_messages[0].content is msg
 
         cl.stop()
+
+
+class TestMessageHandover:
+    """A message is always on the server or in the task journal."""
+
+    def test_claimed_then_submitted_then_deleted(self) -> None:
+        cl, mock_el = _make_polling_listener()
+        steps = MagicMock()
+        mock_el.mark_as_read = steps.mark_as_read
+        mock_el.delete_message = steps.delete_message
+        cl._submit = steps.submit
+
+        cl._process_messages([(b"1", _make_message())])
+
+        assert [c[0] for c in steps.mock_calls] == [
+            "mark_as_read",
+            "submit",
+            "delete_message",
+        ]
+
+    def test_unclaimed_messages_are_left_for_the_next_fetch(self) -> None:
+        """Stopping cuts the connection in the middle of a batch."""
+        cl, mock_el = _make_polling_listener()
+        mock_el.mark_as_read.side_effect = [None, IMAPConnectionError("cut")]
+        submit = MagicMock()
+        cl._submit = submit
+
+        with pytest.raises(IMAPConnectionError):
+            cl._process_messages(
+                [(bytes([n]), _make_message()) for n in range(3)]
+            )
+
+        submit.assert_called_once()
+        assert mock_el.mark_as_read.call_count == 2

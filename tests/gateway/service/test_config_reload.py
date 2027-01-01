@@ -104,6 +104,8 @@ def _make_service(
         )
         svc = GatewayService(server_config, repo_root=tmp_path)
 
+    # Mock adapters produce nothing a real journal could write to disk.
+    svc.task_journal = MagicMock()
     return svc
 
 
@@ -593,6 +595,28 @@ class TestAddRemoveRepo:
             svc._add_repo("new-repo", new_repo)
 
         assert "new-repo" in svc.repo_handlers
+
+    def test_add_repo_recovers_interrupted_tasks(self, tmp_path: Path) -> None:
+        """Before new messages arrive; senders are told once it is added."""
+        svc = _make_service(tmp_path)
+        steps = MagicMock()
+        svc._interruption_notifier = steps.notifier
+        steps.notifier.send.side_effect = lambda repo_id: steps.registered(
+            repo_id in svc.repo_handlers
+        )
+
+        with patch(
+            "airut.gateway.service.gateway.RepoHandler",
+            return_value=steps.handler,
+        ):
+            svc._add_repo("new-repo", _make_email_config(repo_id="new-repo"))
+
+        names = [c[0] for c in steps.mock_calls]
+        assert names.index("notifier.recover_repo") < names.index(
+            "handler.start_listener"
+        )
+        steps.notifier.send.assert_called_once_with("new-repo")
+        steps.registered.assert_called_once_with(True)
 
     def test_add_repo_status_from_listener_health(self, tmp_path: Path) -> None:
         """An added repo is LIVE or DEGRADED as its listeners report.

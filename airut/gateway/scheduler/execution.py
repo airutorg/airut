@@ -18,10 +18,12 @@ from typing import TYPE_CHECKING
 
 from airut.dashboard.tracker import CompletionReason
 from airut.gateway.config import ScheduleConfig
-from airut.gateway.scheduler.delivery import deliver_result
+from airut.gateway.scheduler.delivery import deliver_result, reply_context
 from airut.gateway.service.message_processing import (
+    TaskInterruptedError,
     run_in_sandbox,
 )
+from airut.gateway.service.task_journal import TaskRecord
 from airut.units import format_size
 
 
@@ -68,18 +70,75 @@ def execute_scheduled_task(
                 service, repo_handler, schedule_name, config, task_id
             )
     except Exception:
-        logger.exception(
-            "Schedule '%s/%s': execution failed (task %s)",
-            repo_id,
-            schedule_name,
-            task_id,
-        )
-        reason = CompletionReason.INTERNAL_ERROR
+        if service.stopping:
+            logger.info(
+                "Schedule '%s/%s': interrupted by shutdown (task %s)",
+                repo_id,
+                schedule_name,
+                task_id,
+            )
+            reason = CompletionReason.INTERRUPTED
+        else:
+            logger.exception(
+                "Schedule '%s/%s': execution failed (task %s)",
+                repo_id,
+                schedule_name,
+                task_id,
+            )
+            reason = CompletionReason.INTERNAL_ERROR
     finally:
+        # An interrupted run stays in the journal: the next start tells
+        # the recipient.
+        if reason is not CompletionReason.INTERRUPTED:
+            service.task_journal.remove(task_id)
         service.tracker.complete_task(task_id, reason)
         # Check deferred config reloads
         service._check_pending_repo_reload(repo_id)
         service._check_pending_server_reload()
+
+
+def _run_and_deliver(
+    service: GatewayService,
+    repo_handler: RepoHandler,
+    schedule_name: str,
+    config: ScheduleConfig,
+    task_id: str,
+    *,
+    prompt: str,
+    conversation_id: str | None = None,
+) -> None:
+    """Run Claude for a schedule and deliver the result.
+
+    The run is in the task journal meanwhile.
+
+    Raises:
+        TaskInterruptedError: If the gateway is stopping and the result
+            did not get out.
+    """
+    context = reply_context(repo_handler, schedule_name, config)
+    if context is not None:
+        service.task_journal.add(
+            TaskRecord(
+                task_id=task_id,
+                repo_id=repo_handler.config.repo_id,
+                channel=config.deliver.channel,
+                reply_context=context,
+                conversation_id=conversation_id,
+                scheduled=True,
+            )
+        )
+    result = run_in_sandbox(
+        service,
+        repo_handler,
+        prompt=prompt,
+        task_id=task_id,
+        model=config.model or repo_handler.config.model,
+        effort=config.effort or repo_handler.config.effort,
+        conversation_id=conversation_id,
+    )
+    delivered = deliver_result(repo_handler, schedule_name, config, result)
+    if not delivered and service.stopping:
+        raise TaskInterruptedError
 
 
 def _execute_prompt_mode(
@@ -94,26 +153,17 @@ def _execute_prompt_mode(
     assert config.prompt is not None
 
     prompt = _build_prompt(repo_handler, schedule_name, config, config.prompt)
-    model = config.model or repo_handler.config.model
-    effort = config.effort or repo_handler.config.effort
 
     logger.info(
         "Schedule '%s/%s': executing prompt mode (model=%s)",
         repo_id,
         schedule_name,
-        model,
+        config.model or repo_handler.config.model,
     )
 
-    result = run_in_sandbox(
-        service,
-        repo_handler,
-        prompt=prompt,
-        task_id=task_id,
-        model=model,
-        effort=effort,
+    _run_and_deliver(
+        service, repo_handler, schedule_name, config, task_id, prompt=prompt
     )
-
-    deliver_result(repo_handler, schedule_name, config, result)
     return CompletionReason.SUCCESS
 
 
@@ -157,6 +207,10 @@ def _execute_script_mode(
     stdout = cmd_result.stdout
     stderr = cmd_result.stderr
 
+    if exit_code != 0 and service.stopping:
+        # Stopping killed the trigger; that is no failure to investigate.
+        raise TaskInterruptedError
+
     if exit_code == 0 and not stdout.strip():
         # No output, no action needed
         logger.info(
@@ -179,28 +233,24 @@ def _execute_script_mode(
         )
 
     prompt = _build_prompt(repo_handler, schedule_name, config, body)
-    model = config.model or repo_handler.config.model
-    effort = config.effort or repo_handler.config.effort
 
     logger.info(
         "Schedule '%s/%s': running Claude after trigger (exit=%d, model=%s)",
         repo_id,
         schedule_name,
         exit_code,
-        model,
+        config.model or repo_handler.config.model,
     )
 
-    result = run_in_sandbox(
+    _run_and_deliver(
         service,
         repo_handler,
+        schedule_name,
+        config,
+        task_id,
         prompt=prompt,
-        task_id=task_id,
-        model=model,
-        effort=effort,
         conversation_id=conversation_id,
     )
-
-    deliver_result(repo_handler, schedule_name, config, result)
     return CompletionReason.SUCCESS
 
 
