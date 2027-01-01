@@ -646,6 +646,11 @@ systemctl --user stop airut
 airut uninstall-service
 ```
 
+Stopping gives running tasks `execution.shutdown_timeout` seconds to finish.
+Users whose tasks are cut off, by a restart or by a crash, get a message once
+Airut is running again, and can reply to continue. Messages that were still
+waiting in the queue are answered with a request to send them again.
+
 ### Updating
 
 Use the built-in update command to upgrade airut. It handles stopping the

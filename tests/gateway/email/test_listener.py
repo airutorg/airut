@@ -316,9 +316,9 @@ def test_fetch_unread_uses_uid_commands(email_config, sample_email_bytes):
     mock_conn.select.return_value = ("OK", [b"42"])
     mock_conn.uid.side_effect = [
         ("OK", [b"101 102 103"]),  # UID SEARCH
-        ("OK", [(b"101 (RFC822 {123})", sample_email_bytes)]),
-        ("OK", [(b"102 (RFC822 {123})", sample_email_bytes)]),
-        ("OK", [(b"103 (RFC822 {123})", sample_email_bytes)]),
+        ("OK", [(b"101 (BODY[] {123})", sample_email_bytes)]),
+        ("OK", [(b"102 (BODY[] {123})", sample_email_bytes)]),
+        ("OK", [(b"103 (BODY[] {123})", sample_email_bytes)]),
     ]
 
     messages = listener.fetch_unread()
@@ -335,6 +335,8 @@ def test_fetch_unread_uses_uid_commands(email_config, sample_email_bytes):
     # Must use uid() — never connection.search() or connection.fetch()
     assert mock_conn.uid.call_count == 4
     mock_conn.uid.assert_any_call("search", "UNSEEN")
+    # PEEK leaves messages unread until each one is claimed
+    mock_conn.uid.assert_any_call("fetch", b"101", "(BODY.PEEK[])")
     mock_conn.search.assert_not_called()
     mock_conn.fetch.assert_not_called()
 
@@ -350,9 +352,9 @@ def test_fetch_unread_success(email_config, sample_email_bytes):
     mock_conn.select.return_value = ("OK", [b"42"])
     mock_conn.uid.side_effect = [
         ("OK", [b"1 2 3"]),  # UID SEARCH
-        ("OK", [(b"1 (RFC822 {123})", sample_email_bytes)]),
-        ("OK", [(b"2 (RFC822 {123})", sample_email_bytes)]),
-        ("OK", [(b"3 (RFC822 {123})", sample_email_bytes)]),
+        ("OK", [(b"1 (BODY[] {123})", sample_email_bytes)]),
+        ("OK", [(b"2 (BODY[] {123})", sample_email_bytes)]),
+        ("OK", [(b"3 (BODY[] {123})", sample_email_bytes)]),
     ]
 
     messages = listener.fetch_unread()
@@ -444,7 +446,7 @@ def test_fetch_unread_skip_failed_message(email_config, sample_email_bytes):
     mock_conn.select.return_value = ("OK", [b"42"])
     mock_conn.uid.side_effect = [
         ("OK", [b"1 2"]),  # UID SEARCH
-        ("OK", [(b"1 (RFC822 {123})", sample_email_bytes)]),
+        ("OK", [(b"1 (BODY[] {123})", sample_email_bytes)]),
         ("NO", []),  # Second message fails
     ]
 
@@ -466,16 +468,41 @@ def test_fetch_unread_malformed_response_bytes_not_tuple(
     mock_conn.select.return_value = ("OK", [b"42"])
     mock_conn.uid.side_effect = [
         ("OK", [b"1 2"]),  # UID SEARCH
-        ("OK", [(b"1 (RFC822 {123})", sample_email_bytes)]),
+        ("OK", [(b"1 (BODY[] {123})", sample_email_bytes)]),
         # Malformed response: data[0] is bytes, not a tuple
         # This can happen with some IMAP servers
         ("OK", [b")"]),
+        ("OK", [None]),  # UID STORE
     ]
 
     messages = listener.fetch_unread()
 
     # Should get 1 message (second one has malformed response)
     assert len(messages) == 1
+
+
+def test_fetch_unread_after_unrelated_update(email_config, sample_email_bytes):
+    """Servers may report another message's new flags first."""
+    listener = EmailListener(email_config.channels["email"])
+    mock_conn = MagicMock()
+    listener.connection = mock_conn
+    mock_conn.select.return_value = ("OK", [b"42"])
+    mock_conn.uid.side_effect = [
+        ("OK", [b"7"]),  # UID SEARCH
+        (
+            "OK",
+            [
+                b"1 (FLAGS (\\Flagged))",
+                (b"2 (UID 7 BODY[] {123}", sample_email_bytes),
+                b")",
+            ],
+        ),
+    ]
+
+    ((msg_id, email),) = listener.fetch_unread()
+
+    assert msg_id == b"7"
+    assert email.raw == sample_email_bytes
 
 
 def test_fetch_unread_malformed_response_non_bytes_body(email_config, caplog):
@@ -489,7 +516,8 @@ def test_fetch_unread_malformed_response_non_bytes_body(email_config, caplog):
     mock_conn.uid.side_effect = [
         ("OK", [b"1"]),  # UID SEARCH
         # Body element is int, not bytes (crash scenario)
-        ("OK", [(b"1 (RFC822 {123})", 12345)]),
+        ("OK", [(b"1 (BODY[] {123})", 12345)]),
+        ("OK", [None]),  # UID STORE
     ]
 
     messages = listener.fetch_unread()
@@ -498,6 +526,8 @@ def test_fetch_unread_malformed_response_non_bytes_body(email_config, caplog):
     assert len(messages) == 0
     # Should log warning about unexpected type
     assert "Unexpected message body type for ID 1: int" in caplog.text
+    # Not fetched again, which would repeat forever
+    mock_conn.uid.assert_called_with("store", "1", "+FLAGS", "\\Seen")
 
 
 def test_disconnect_success(email_config):

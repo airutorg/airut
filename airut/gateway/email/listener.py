@@ -235,7 +235,11 @@ class EmailListener:
             raise IMAPLoginError(f"IMAP login failed: {e}") from e
 
     def fetch_unread(self) -> list[tuple[bytes, IncomingEmail]]:
-        """Fetch unread messages from INBOX.
+        """Fetch unread messages from INBOX, leaving them unread.
+
+        A message counts as received only once ``mark_as_read()`` is
+        called on it; until then it is fetched again, also after a
+        restart.
 
         Returns:
             List of tuples (imap_uid, email).
@@ -260,21 +264,27 @@ class EmailListener:
             messages = []
 
             for msg_id in message_ids[0].split():
-                status, data = self.connection.uid("fetch", msg_id, "(RFC822)")
+                status, data = self.connection.uid(
+                    "fetch", msg_id, "(BODY.PEEK[])"
+                )
 
                 # IMAP fetch returns data like [(header, body), b')']
                 # We need to validate the response format before parsing
-                if status == "OK" and data[0] and isinstance(data[0], tuple):
-                    message_bytes = data[0][1]
-                    if isinstance(message_bytes, bytes):
-                        email = IncomingEmail.parse(message_bytes)
-                        messages.append((msg_id, email))
-                    else:
-                        logger.warning(
-                            "Unexpected message body type for ID %s: %s",
-                            msg_id.decode(),
-                            type(message_bytes).__name__,
-                        )
+                if status != "OK":
+                    continue
+                # Updates about other messages may come before this one
+                parts = [part for part in data if isinstance(part, tuple)]
+                body = parts[0][1] if parts else None
+                if isinstance(body, bytes):
+                    messages.append((msg_id, IncomingEmail.parse(body)))
+                else:
+                    logger.warning(
+                        "Unexpected message body type for ID %s: %s",
+                        msg_id.decode(),
+                        type(body).__name__,
+                    )
+                    # Or it would be fetched again and again
+                    self.mark_as_read(msg_id)
 
             if messages:
                 logger.info("Fetched %d unread messages", len(messages))

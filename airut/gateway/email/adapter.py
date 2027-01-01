@@ -11,12 +11,14 @@ authentication (DMARC and DKIM), MIME parsing, and SMTP reply delivery.
 
 from __future__ import annotations
 
+import base64
 import logging
 from dataclasses import dataclass, field
 from email.message import Message
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, cast
 
+from airut._json_types import JsonDict
 from airut.gateway.channel import (
     AuthenticationError,
     ChannelAdapter,
@@ -163,6 +165,11 @@ class EmailChannelAdapter(ChannelAdapter):
         )
 
     @property
+    def channel_type(self) -> str:
+        """Channel type identifier."""
+        return self._config.channel_type
+
+    @property
     def listener(self) -> EmailChannelListener:
         """Email channel listener for message lifecycle management.
 
@@ -263,6 +270,9 @@ class EmailChannelAdapter(ChannelAdapter):
         # (e.g. allowing empty body when subject carries the request).
         msg_subject = subject if not conv_id and subject else ""
 
+        # A Header object, not text, if it has undecodable 8-bit bytes
+        message_id = headers.get("Message-ID")
+
         return EmailParsedMessage(
             sender=authenticated_sender,
             sender_display=sender,
@@ -272,7 +282,7 @@ class EmailChannelAdapter(ChannelAdapter):
             display_title=subject or "(no subject)",
             channel_context=ctx,
             subject=msg_subject,
-            original_message_id=headers.get("Message-ID"),
+            original_message_id=None if message_id is None else str(message_id),
             original_references=references,
             decoded_subject=subject,
             _raw_messages=[email_msg],
@@ -441,18 +451,13 @@ class EmailChannelAdapter(ChannelAdapter):
         parsed: ParsedMessage,
         conversation_id: str | None,
         error_message: str,
-    ) -> None:
+    ) -> bool:
         """Send error notification email."""
         assert isinstance(parsed, EmailParsedMessage)
 
-        if conversation_id:
-            subject, references_list = self._build_reply_headers(
-                parsed, conversation_id
-            )
-        else:
-            subject = f"Re: {parsed.decoded_subject}"
-            message_id = parsed.original_message_id
-            references_list = [message_id] if message_id else []
+        subject, references_list = self._build_reply_headers(
+            parsed, conversation_id
+        )
 
         try:
             self._responder.send_reply(
@@ -464,6 +469,82 @@ class EmailChannelAdapter(ChannelAdapter):
             )
         except SMTPSendError as e:
             logger.error("Failed to send error reply: %s", e)
+            return False
+        return True
+
+    def send_notice(
+        self,
+        parsed: ParsedMessage,
+        conversation_id: str | None,
+        text: str,
+    ) -> None:
+        """Send an interruption notice as a reply to the message."""
+        assert isinstance(parsed, EmailParsedMessage)
+
+        subject, references_list = self._build_reply_headers(
+            parsed, conversation_id
+        )
+        if parsed.original_message_id is None:
+            # A scheduled run: this email starts the thread.
+            subject = subject.removeprefix("Re: ")
+
+        try:
+            self._responder.send_reply(
+                to=parsed.sender,
+                subject=subject,
+                body=text,
+                in_reply_to=parsed.original_message_id,
+                references=references_list,
+                message_id=(
+                    generate_message_id(
+                        conversation_id, self._config.account.from_address
+                    )
+                    if conversation_id
+                    else None
+                ),
+            )
+        except SMTPSendError as e:
+            raise ChannelSendError(str(e)) from e
+
+    def dump_raw(self, raw_message: RawMessage[IncomingEmail]) -> JsonDict:
+        """Serialize a fetched email, byte for byte (DKIM covers them)."""
+        return {
+            "sender": raw_message.sender,
+            "display_title": raw_message.display_title,
+            "email": base64.b64encode(raw_message.content.raw).decode(),
+        }
+
+    def load_raw(self, data: JsonDict) -> RawMessage[IncomingEmail]:
+        """Restore an email from ``dump_raw()``."""
+        return RawMessage(
+            sender=cast(str, data["sender"]),
+            content=IncomingEmail.parse(
+                base64.b64decode(cast(str, data["email"]))
+            ),
+            display_title=cast(str, data["display_title"]),
+        )
+
+    def dump_reply_context(self, parsed: ParsedMessage) -> JsonDict:
+        """Serialize the recipient and threading headers of a reply."""
+        assert isinstance(parsed, EmailParsedMessage)
+        return {
+            "to": parsed.sender,
+            "subject": parsed.decoded_subject,
+            "message_id": parsed.original_message_id,
+            "references": list(parsed.original_references),
+        }
+
+    def load_reply_context(self, data: JsonDict) -> EmailParsedMessage:
+        """Restore a bodiless email from ``dump_reply_context()``."""
+        return EmailParsedMessage(
+            sender=cast(str, data["to"]),
+            body="",
+            conversation_id=None,
+            model_hint=None,
+            original_message_id=cast(str | None, data["message_id"]),
+            original_references=cast(list[str], data["references"]),
+            decoded_subject=cast(str, data["subject"]),
+        )
 
     def send_new_message(
         self,
@@ -575,17 +656,25 @@ class EmailChannelAdapter(ChannelAdapter):
     def _build_reply_headers(
         self,
         parsed: EmailParsedMessage,
-        conversation_id: str,
+        conversation_id: str | None,
     ) -> tuple[str, list[str]]:
         """Build subject and references for an email reply.
 
         Args:
             parsed: Email parsed message with threading state.
-            conversation_id: Conversation ID.
+            conversation_id: Conversation ID, or None if the message did
+                not get as far as having one.
 
         Returns:
             Tuple of (subject, references_list).
         """
+        if conversation_id is None:
+            message_id = parsed.original_message_id
+            return (
+                f"Re: {parsed.decoded_subject}",
+                [message_id] if message_id else [],
+            )
+
         # Strip existing "Re: " prefixes to avoid accumulation
         clean_subject = parsed.decoded_subject
         while clean_subject.lower().startswith("re: "):

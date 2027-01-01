@@ -393,15 +393,16 @@ Color is enabled when:
 
 ## Configuration Paths
 
-| Path                                    | Purpose                           |
-| --------------------------------------- | --------------------------------- |
-| `~/.config/airut/airut.yaml`            | Server config (created by `init`) |
-| `~/.config/airut/.env`                  | Environment variables for secrets |
-| `~/.config/systemd/user/`               | Systemd user unit files           |
-| `~/.local/bin/airut`                    | Default binary location (uv tool) |
-| `~/.local/state/airut/`                 | State directory (XDG state)       |
-| `~/.local/state/airut/<repo_id>/`       | Per-repo runtime state            |
-| `~/.local/state/airut/claude-binaries/` | Cached Claude Code binaries       |
+| Path                                     | Purpose                           |
+| ---------------------------------------- | --------------------------------- |
+| `~/.config/airut/airut.yaml`             | Server config (created by `init`) |
+| `~/.config/airut/.env`                   | Environment variables for secrets |
+| `~/.config/systemd/user/`                | Systemd user unit files           |
+| `~/.local/bin/airut`                     | Default binary location (uv tool) |
+| `~/.local/state/airut/`                  | State directory (XDG state)       |
+| `~/.local/state/airut/<repo_id>/`        | Per-repo runtime state            |
+| `~/.local/state/airut/claude-binaries/`  | Cached Claude Code binaries       |
+| `~/.local/state/airut/unfinished-tasks/` | Records of unfinished tasks       |
 
 The config file and its `.env` follow
 [Config File Selection](#config-file-selection). The state directory is, in
@@ -446,7 +447,9 @@ cycle, which would briefly interrupt email processing for no benefit.
 ### Why Block on In-Flight Tasks?
 
 Stopping the gateway gives running tasks only `execution.shutdown_timeout`
-(default 60 s) to finish before their Claude Code containers are killed,
-potentially losing work in progress. The pre-flight check queries the dashboard
-health endpoint for task counts and blocks unless the operator explicitly opts
-in with `--force` or `--wait`.
+(default 60 s) to finish before their Claude Code containers are killed. Users
+of interrupted tasks are told after the restart and can continue them (see
+[Interrupted Tasks](gateway-architecture.md#interrupted-tasks)), but have to
+step in to do so. The pre-flight check queries the dashboard health endpoint for
+task counts and blocks unless the operator explicitly opts in with `--force` or
+`--wait`.

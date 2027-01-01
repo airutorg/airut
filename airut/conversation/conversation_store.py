@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from airut._files import write_durably
 from airut._json_types import JsonDict, JsonValue
 from airut.claude_output.types import _KNOWN_USAGE_KEYS, Usage
 
@@ -220,8 +221,9 @@ class ConversationStore:
         if metadata.undelivered:
             data["undelivered"] = dict(metadata.undelivered)
 
-        with self._file_path.open("w") as f:
-            json.dump(data, f, indent=2)
+        # A power cut must not truncate this: without the session IDs the
+        # conversation could not be resumed.
+        write_durably(self._file_path, json.dumps(data, indent=2))
 
         logger.debug(
             "Saved conversation metadata with %d replies to %s",

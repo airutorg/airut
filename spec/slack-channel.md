@@ -328,6 +328,11 @@ message is acknowledged with its own `:eyes:` and its timestamp is accumulated
 on the surviving pending message, so when the merged task finishes every
 constituent message has its `:eyes:` replaced.
 
+A task interrupted by a gateway restart keeps its `:eyes:` until the
+[interruption notice](gateway-architecture.md#interrupted-tasks) is posted after
+the next start. They are then removed without a terminal reaction: the task
+neither succeeded nor failed.
+
 If preparation fails before `RUNNING`, the status is cleared implicitly by the
 error notification: prep-failure paths post via `send_error()`, and Slack clears
 an active status on the next thread post. (If that post also fails because Slack
@@ -920,6 +925,7 @@ dispatches on the channel config type to construct the right adapter.
 | `report_phase()`           | DM: `PREPARING` → set loading status, `RUNNING` → clear it. Channel: `COMPLETED`/`FAILED` → swap `:eyes:` for `:white_check_mark:`/`:x:` on every acknowledged message; `PREPARING`/`RUNNING` are ignored                                                                       |
 | `send_reply()`             | Render Markdown → `mrkdwn`, apply outbound mention rewriting against the per-thread candidate set, post via the `text` parameter (splitting/file-upload past the size limit), upload outbox files, and set the thread title (DM only)                                           |
 | `send_error()`             | Post error text to the thread                                                                                                                                                                                                                                                   |
+| `send_notice()`            | Post the interruption notice to the thread as is, then remove the `:eyes:` from every acknowledged message                                                                                                                                                                      |
 
 ### Listener
 

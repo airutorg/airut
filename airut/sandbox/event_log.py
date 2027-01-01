@@ -15,6 +15,7 @@ grouped by reply when reading back.
 
 import json
 import logging
+import os
 from pathlib import Path
 
 from airut._json_types import JsonDict
@@ -65,12 +66,20 @@ class EventLog:
         """Write a delimiter between replies.
 
         Call this before appending events for a new reply to ensure
-        events can be grouped by reply when reading back.
+        events can be grouped by reply when reading back.  The delimiter
+        is flushed to disk: were a power cut to lose it, the previous
+        reply's events would pass for this one's.
         """
         # Only write delimiter if file exists and is non-empty
         if self.file_path.exists() and self.file_path.stat().st_size > 0:
-            with self.file_path.open("a") as f:
-                f.write("\n")
+            with self.file_path.open("rb+") as f:
+                f.seek(-1, os.SEEK_END)
+                # A power cut can leave a partial last line, which must
+                # be ended too for a blank line to follow.
+                ended = f.read(1) == b"\n"
+                f.write(b"\n" if ended else b"\n\n")
+                f.flush()
+                os.fsync(f.fileno())
 
     def read_all(self) -> list[list[StreamEvent]]:
         """Read all events, grouped by reply.
@@ -83,7 +92,8 @@ class EventLog:
             return []
 
         try:
-            content = self.file_path.read_text()
+            # A power cut can also leave a partial character
+            content = self.file_path.read_text(errors="replace")
         except OSError as e:
             logger.warning("Failed to read event log %s: %s", self.file_path, e)
             return []
@@ -116,6 +126,22 @@ class EventLog:
             return all_replies[index]
         return []
 
+    def read_current(self) -> list[StreamEvent]:
+        """Read the events logged since the last ``start_new_reply()``.
+
+        Unlike the last group of ``read_all()``, this is empty when the
+        current reply was started but has logged nothing.  Lines damaged
+        by a crash are skipped.
+
+        Returns:
+            Events of the current reply, or empty list if there are none.
+        """
+        try:
+            content = self.file_path.read_text(errors="replace")
+        except FileNotFoundError:
+            return []
+        return _parse_chunk(content.rpartition("\n\n")[2])
+
     def tail(self, offset: int = 0) -> tuple[list[StreamEvent], int]:
         """Read new events from a byte offset.
 
@@ -133,7 +159,7 @@ class EventLog:
             return [], 0
 
         try:
-            with self.file_path.open("r") as f:
+            with self.file_path.open("r", errors="replace") as f:
                 f.seek(offset)
                 new_content = f.read()
                 new_offset = f.tell()

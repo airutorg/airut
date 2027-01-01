@@ -13,6 +13,8 @@ The service has been modularized into the following components:
 - adapter_factory: Channel adapter creation from config
 - repo_handler: Per-repository handler (listener, auth, conversation mgmt)
 - message_processing: Message processing and Claude execution
+- task_journal: On-disk record of unfinished tasks
+- interruption: Notices about tasks a restart interrupted
 - usage_stats: Usage statistics extraction from Claude output
 - worker_pool: Shared worker pool for message processing and scheduled runs
 """

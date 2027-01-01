@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 
 if TYPE_CHECKING:
+    from airut._json_types import JsonDict
     from airut.dashboard.tracker import TodoItem
 
 
@@ -332,6 +333,11 @@ class ChannelAdapter(Protocol):
     """
 
     @property
+    def channel_type(self) -> str:
+        """Channel type identifier, as in ``ChannelConfig``."""
+        ...
+
+    @property
     def listener(self) -> ChannelListener:
         """Channel listener for message lifecycle management."""
         ...
@@ -445,8 +451,53 @@ class ChannelAdapter(Protocol):
         parsed: ParsedMessage,
         conversation_id: str | None,
         error_message: str,
+    ) -> bool:
+        """Send an error notification to the user.
+
+        Returns:
+            Whether it was delivered.  Failures are logged.
+        """
+        ...
+
+    def send_notice(
+        self,
+        parsed: ParsedMessage,
+        conversation_id: str | None,
+        text: str,
     ) -> None:
-        """Send an error notification to the user."""
+        """Tell the user that a restart interrupted their task.
+
+        Not presented as an error.  Also clears any sign on the channel
+        that the task is still in progress.  ``parsed`` may come from
+        ``load_reply_context()``.
+
+        Raises:
+            ChannelSendError: If the notice was not delivered.
+        """
+        ...
+
+    def dump_raw(self, raw_message: RawMessage[Any]) -> JsonDict:
+        """Serialize a message that has not been authenticated yet.
+
+        The gateway keeps it on disk while the message is queued, so
+        that a message a restart cut off can still be authenticated, and
+        its sender told, after the next start.
+        """
+        ...
+
+    def load_raw(self, data: JsonDict) -> RawMessage[Any]:
+        """Restore a message from ``dump_raw()``."""
+        ...
+
+    def dump_reply_context(self, parsed: ParsedMessage) -> JsonDict:
+        """Serialize what ``send_notice()`` needs from *parsed*.
+
+        Leaves out the message body, which a notice does not need.
+        """
+        ...
+
+    def load_reply_context(self, data: JsonDict) -> ParsedMessage:
+        """Restore a bodiless message from ``dump_reply_context()``."""
         ...
 
     def create_plan_streamer(

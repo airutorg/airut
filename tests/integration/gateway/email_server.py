@@ -345,10 +345,10 @@ class MinimalIMAPHandler:
             if msg is None:
                 return [f"{tag} NO Message not found"]
 
-            if "RFC822" in fetch_items.upper():
+            if "BODY.PEEK[]" in fetch_items.upper():
                 msg_bytes = msg.as_bytes()
                 return [
-                    f"* {seq_num} FETCH (RFC822 "
+                    f"* {seq_num} FETCH (BODY[] "
                     f"{{{len(msg_bytes)}}}\r\n".encode()
                     + msg_bytes
                     + b")\r\n",
@@ -432,10 +432,10 @@ class MinimalIMAPHandler:
             if msg is None:
                 return [f"{tag} OK FETCH completed"]
 
-            if "RFC822" in fetch_items.upper():
+            if "BODY.PEEK[]" in fetch_items.upper():
                 msg_bytes = msg.as_bytes()
                 return [
-                    f"* {uid} FETCH (RFC822 {{{len(msg_bytes)}}}\r\n".encode()
+                    f"* {uid} FETCH (BODY[] {{{len(msg_bytes)}}}\r\n".encode()
                     + msg_bytes
                     + b")\r\n",
                     f"{tag} OK FETCH completed",

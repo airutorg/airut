@@ -24,7 +24,10 @@ from airut.gateway.scheduler.execution import (
     _truncate_output,
     execute_scheduled_task,
 )
-from airut.gateway.service.message_processing import SandboxTaskResult
+from airut.gateway.service.message_processing import (
+    SandboxTaskResult,
+    TaskInterruptedError,
+)
 from airut.sandbox import Outcome
 
 
@@ -69,6 +72,7 @@ def _make_sandbox_result(
 def _make_service() -> MagicMock:
     svc = MagicMock()
     svc.tracker = MagicMock()
+    svc.stopping = False
     return svc
 
 
@@ -232,6 +236,108 @@ class TestExecuteScheduledTaskScriptMode:
         assert "failed unexpectedly" in prompt
         assert "Exit code: 1" in prompt
         assert "error output" in prompt
+
+
+class TestInterruption:
+    """Runs cut off by the gateway stopping."""
+
+    @patch("airut.gateway.scheduler.execution.deliver_result")
+    @patch("airut.gateway.scheduler.execution.run_in_sandbox")
+    def test_interrupted_run_stays_in_journal(
+        self, mock_sandbox: MagicMock, mock_deliver: MagicMock
+    ) -> None:
+        svc = _make_service()
+        svc.stopping = True
+        mock_sandbox.side_effect = TaskInterruptedError
+
+        execute_scheduled_task(
+            svc, _make_handler(), "daily", _make_schedule_config(), "task-1"
+        )
+
+        mock_deliver.assert_not_called()
+        svc.task_journal.remove.assert_not_called()
+        svc.tracker.complete_task.assert_called_once_with(
+            "task-1", CompletionReason.INTERRUPTED
+        )
+
+    @pytest.mark.parametrize(
+        ("stopping", "expected"),
+        [
+            (True, CompletionReason.INTERRUPTED),
+            (False, CompletionReason.SUCCESS),
+        ],
+    )
+    @patch("airut.gateway.scheduler.execution.deliver_result")
+    @patch("airut.gateway.scheduler.execution.run_in_sandbox")
+    def test_undelivered_result(
+        self,
+        mock_sandbox: MagicMock,
+        mock_deliver: MagicMock,
+        stopping: bool,
+        expected: CompletionReason,
+    ) -> None:
+        """The network may go down with the gateway."""
+        svc = _make_service()
+        svc.stopping = stopping
+        mock_sandbox.return_value = _make_sandbox_result()
+        mock_deliver.return_value = False
+
+        execute_scheduled_task(
+            svc, _make_handler(), "daily", _make_schedule_config(), "task-1"
+        )
+
+        svc.tracker.complete_task.assert_called_once_with("task-1", expected)
+
+    @patch("airut.gateway.scheduler.execution.deliver_result")
+    @patch("airut.gateway.scheduler.execution.run_in_sandbox")
+    @patch("airut.gateway.scheduler.execution._run_command_task")
+    def test_killed_trigger_does_not_run_claude(
+        self,
+        mock_cmd: MagicMock,
+        mock_sandbox: MagicMock,
+        mock_deliver: MagicMock,
+    ) -> None:
+        svc = _make_service()
+        svc.stopping = True
+        mock_cmd.return_value = MagicMock(exit_code=137, stdout="", stderr="")
+        config = _make_schedule_config(
+            prompt=None, trigger_command="./check.sh"
+        )
+
+        execute_scheduled_task(svc, _make_handler(), "nightly", config, "t")
+
+        mock_sandbox.assert_not_called()
+        mock_deliver.assert_not_called()
+
+    @patch("airut.gateway.scheduler.execution.deliver_result")
+    @patch("airut.gateway.scheduler.execution.reply_context")
+    @patch("airut.gateway.scheduler.execution.run_in_sandbox")
+    def test_run_is_journaled_while_it_lasts(
+        self,
+        mock_sandbox: MagicMock,
+        mock_context: MagicMock,
+        mock_deliver: MagicMock,
+    ) -> None:
+        svc = _make_service()
+        mock_context.return_value = {"to": "user@example.com"}
+
+        def run(*args: object, **kwargs: object) -> SandboxTaskResult:
+            (record,) = svc.task_journal.add.call_args.args
+            assert record.task_id == "task-1"
+            assert record.channel == "email"
+            assert record.reply_context == {"to": "user@example.com"}
+            assert record.scheduled
+            svc.task_journal.remove.assert_not_called()
+            return _make_sandbox_result()
+
+        mock_sandbox.side_effect = run
+
+        execute_scheduled_task(
+            svc, _make_handler(), "daily", _make_schedule_config(), "task-1"
+        )
+
+        mock_deliver.assert_called_once()
+        svc.task_journal.remove.assert_called_once_with("task-1")
 
 
 class TestBuildPrompt:

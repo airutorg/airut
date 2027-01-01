@@ -7,6 +7,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from airut.claude_output import StreamEvent, parse_event
 from airut.sandbox.event_log import EVENTS_FILE_NAME, EventLog
@@ -295,3 +296,63 @@ class TestTail:
         events, offset = log.tail(0)
         assert events == []
         assert offset == 0
+
+
+class TestReadCurrent:
+    """Tests for EventLog.read_current."""
+
+    def test_no_file(self, tmp_path: Path) -> None:
+        assert EventLog(tmp_path).read_current() == []
+
+    def test_first_reply(self, tmp_path: Path) -> None:
+        log = EventLog(tmp_path)
+        log.append_event(_system_event("sess-1"))
+        assert [e.session_id for e in log.read_current()] == ["sess-1"]
+
+    def test_only_the_latest_reply(self, tmp_path: Path) -> None:
+        log = EventLog(tmp_path)
+        log.append_event(_system_event("sess-1"))
+        log.start_new_reply()
+        log.append_event(_system_event("sess-2"))
+        assert [e.session_id for e in log.read_current()] == ["sess-2"]
+
+    def test_empty_when_reply_logged_nothing(self, tmp_path: Path) -> None:
+        log = EventLog(tmp_path)
+        log.append_event(_system_event("sess-1"))
+        log.start_new_reply()
+        assert log.read_current() == []
+
+    def test_skips_lines_damaged_by_a_crash(self, tmp_path: Path) -> None:
+        log = EventLog(tmp_path)
+        log.append_event(_system_event("sess-1"))
+        with log.file_path.open("ab") as f:
+            f.write(b'{"type": "assist\xff\x00\x00')
+        assert [e.session_id for e in log.read_current()] == ["sess-1"]
+
+    def test_reply_after_partial_line_is_separate(self, tmp_path: Path) -> None:
+        """A power cut can end the log in the middle of a line."""
+        log = EventLog(tmp_path)
+        log.append_event(_system_event("sess-1"))
+        with log.file_path.open("ab") as f:
+            f.write(b'{"type": "assist\xc3')
+
+        log.start_new_reply()
+        assert log.read_current() == []
+        log.append_event(_system_event("sess-2"))
+
+        assert [e.session_id for e in log.read_current()] == ["sess-2"]
+        assert [len(reply) for reply in log.read_all()] == [1, 1]
+        assert len(log.tail()[0]) == 2
+
+    def test_start_of_reply_survives_power_cut(self, tmp_path: Path) -> None:
+        """Else the previous reply would pass for the interrupted one."""
+        log = EventLog(tmp_path)
+        log.append_event(_system_event("sess-1"))
+        flushed: list[bytes] = []
+        with patch(
+            "airut.sandbox.event_log.os.fsync",
+            side_effect=lambda fd: flushed.append(log.file_path.read_bytes()),
+        ):
+            log.start_new_reply()
+        (content,) = flushed
+        assert content.endswith(b"\n\n")

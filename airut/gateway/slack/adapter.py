@@ -207,6 +207,11 @@ class SlackChannelAdapter(ChannelAdapter):
         )
 
     @property
+    def channel_type(self) -> str:
+        """Channel type identifier."""
+        return self._config.channel_type
+
+    @property
     def listener(self) -> SlackChannelListener:
         """Slack channel listener for message lifecycle management.
 
@@ -415,7 +420,7 @@ class SlackChannelAdapter(ChannelAdapter):
             self._client.reactions_add(
                 channel=channel_id, timestamp=message_ts, name=name
             )
-        except SlackApiError as e:
+        except (SlackApiError, SlackRequestError, OSError) as e:
             logger.warning("Failed to add Slack reaction (non-fatal): %s", e)
 
     def _remove_reaction(
@@ -426,7 +431,7 @@ class SlackChannelAdapter(ChannelAdapter):
             self._client.reactions_remove(
                 channel=channel_id, timestamp=message_ts, name=name
             )
-        except SlackApiError as e:
+        except (SlackApiError, SlackRequestError, OSError) as e:
             logger.warning("Failed to remove Slack reaction (non-fatal): %s", e)
 
     def save_attachments(
@@ -694,7 +699,7 @@ class SlackChannelAdapter(ChannelAdapter):
         parsed: ParsedMessage,
         conversation_id: str | None,
         error_message: str,
-    ) -> None:
+    ) -> bool:
         """Send error notification to the Slack thread."""
         if not isinstance(parsed, SlackParsedMessage):
             raise TypeError(
@@ -707,8 +712,78 @@ class SlackChannelAdapter(ChannelAdapter):
                 thread_ts=parsed.slack_thread_ts,
                 text=f"An error occurred: {error_message}",
             )
-        except SlackApiError as e:
+        except (SlackApiError, SlackRequestError, OSError) as e:
             logger.error("Failed to send Slack error message: %s", e)
+            return False
+        return True
+
+    def send_notice(
+        self,
+        parsed: ParsedMessage,
+        conversation_id: str | None,
+        text: str,
+    ) -> None:
+        """Post an interruption notice to the Slack thread.
+
+        Removes the ``:eyes:`` reactions, since nothing is in progress
+        any more, without marking the messages as failed.
+        """
+        if not isinstance(parsed, SlackParsedMessage):
+            raise TypeError(
+                f"Expected SlackParsedMessage, got {type(parsed).__name__}"
+            )
+
+        try:
+            self._client.chat_postMessage(
+                channel=parsed.slack_channel_id,
+                thread_ts=parsed.slack_thread_ts,
+                text=text,
+            )
+        except (SlackApiError, SlackRequestError, OSError) as e:
+            raise ChannelSendError(str(e)) from e
+        for message_ts in parsed.acknowledged_message_ts:
+            self._remove_reaction(parsed.slack_channel_id, message_ts, "eyes")
+
+    def dump_raw(self, raw_message: RawMessage[JsonDict]) -> JsonDict:
+        """Serialize a Slack event."""
+        return {
+            "sender": raw_message.sender,
+            "display_title": raw_message.display_title,
+            "event": dict(raw_message.content),
+        }
+
+    def load_raw(self, data: JsonDict) -> RawMessage[JsonDict]:
+        """Restore a Slack event from ``dump_raw()``."""
+        return RawMessage(
+            sender=cast(str, data["sender"]),
+            content=cast(JsonDict, data["event"]),
+            display_title=cast(str, data["display_title"]),
+        )
+
+    def dump_reply_context(self, parsed: ParsedMessage) -> JsonDict:
+        """Serialize the thread and the messages acknowledged in it."""
+        if not isinstance(parsed, SlackParsedMessage):
+            raise TypeError(
+                f"Expected SlackParsedMessage, got {type(parsed).__name__}"
+            )
+        return {
+            "sender": parsed.sender,
+            "channel": parsed.slack_channel_id,
+            "thread_ts": parsed.slack_thread_ts,
+            "acknowledged": list(parsed.acknowledged_message_ts),
+        }
+
+    def load_reply_context(self, data: JsonDict) -> SlackParsedMessage:
+        """Restore a bodiless message from ``dump_reply_context()``."""
+        return SlackParsedMessage(
+            sender=cast(str, data["sender"]),
+            body="",
+            conversation_id=None,
+            model_hint=None,
+            slack_channel_id=cast(str, data["channel"]),
+            slack_thread_ts=cast(str, data["thread_ts"]),
+            acknowledged_message_ts=cast(list[str], data["acknowledged"]),
+        )
 
     def create_plan_streamer(
         self, parsed: ParsedMessage

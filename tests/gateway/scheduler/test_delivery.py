@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from airut.conversation import (
     ConversationLayout,
     ConversationStore,
@@ -22,6 +24,7 @@ from airut.gateway.email.adapter import EmailChannelAdapter
 from airut.gateway.scheduler.delivery import (
     _deliver_via_email,
     deliver_result,
+    reply_context,
 )
 from airut.gateway.service.message_processing import SandboxTaskResult
 from airut.gateway.service.usage_stats import UsageStats
@@ -61,6 +64,34 @@ def _make_result(
         layout=layout,
         is_error=False,
     )
+
+
+class TestReplyContext:
+    """Where to tell the recipient of an interrupted run."""
+
+    def test_email(self) -> None:
+        handler = MagicMock()
+        adapter = EmailChannelAdapter(
+            config=MagicMock(),
+            authenticator=MagicMock(),
+            authorizer=MagicMock(),
+            responder=MagicMock(),
+            repo_id="test",
+        )
+        handler.adapters = {"email": adapter}
+
+        context = reply_context(handler, "daily", _make_schedule_config())
+
+        assert context is not None
+        parsed = adapter.load_reply_context(context)
+        assert parsed.sender == "user@example.com"
+        assert parsed.decoded_subject == "daily"
+        assert parsed.original_message_id is None
+
+    def test_undeliverable_channel(self) -> None:
+        handler = MagicMock()
+        handler.adapters = {}
+        assert reply_context(handler, "daily", _make_schedule_config()) is None
 
 
 class TestDeliverResult:
@@ -220,3 +251,28 @@ class TestDeliverViaEmail:
         _deliver_via_email(adapter, "daily", config, result)
 
         assert [p.name for p in layout.outbox.iterdir()] == ["file.txt"]
+
+
+class TestDeliveryOutcome:
+    """Whether the recipient got the result."""
+
+    @pytest.mark.parametrize("error", [None, OSError("unreachable")])
+    def test_email(self, error: Exception | None) -> None:
+        handler = MagicMock()
+        adapter = MagicMock(spec=EmailChannelAdapter)
+        adapter.send_new_message.return_value = []
+        adapter.send_new_message.side_effect = error
+        handler.adapters = {"email": adapter}
+
+        delivered = deliver_result(
+            handler, "daily", _make_schedule_config(), _make_result()
+        )
+
+        assert delivered is (error is None)
+
+    def test_no_channel(self) -> None:
+        handler = MagicMock()
+        handler.adapters = {}
+        assert not deliver_result(
+            handler, "daily", _make_schedule_config(), _make_result()
+        )

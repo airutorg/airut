@@ -332,12 +332,19 @@ class EmailChannelListener(ChannelListener):
     def _process_messages(
         self, messages: list[tuple[bytes, IncomingEmail]]
     ) -> None:
-        """Delete each fetched message from the server and submit it.
+        """Submit each fetched message and delete it from the server.
+
+        Each message is first marked as read, so that it is never
+        submitted twice, and deleted last: submitting records it in the
+        task journal, so a shutdown or crash leaves it in one place or the
+        other.  One cut off right after marking stays on the server but is
+        not fetched again.  Messages not reached stay unread for the next
+        fetch.
 
         Raises:
-            IMAPConnectionError: If the connection fails while deleting,
-                so the loop reconnects.  Other per-message errors are
-                logged and the next message is processed.
+            IMAPConnectionError: If the connection fails, so the loop
+                reconnects.  Other per-message errors are logged and the
+                next message is processed.
         """
         assert self._submit is not None
         if messages:
@@ -345,8 +352,9 @@ class EmailChannelListener(ChannelListener):
 
         for msg_id, message in messages:
             try:
-                self._email_listener.delete_message(msg_id)
+                self._email_listener.mark_as_read(msg_id)
                 self._submit(_raw_message(message))
+                self._email_listener.delete_message(msg_id)
             except IMAPConnectionError:
                 raise  # Bubble up for reconnection
             except Exception as e:

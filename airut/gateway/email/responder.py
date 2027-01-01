@@ -35,6 +35,13 @@ from airut.units import MB, format_size
 
 logger = logging.getLogger(__name__)
 
+#: How long, in seconds, the SMTP server may leave an operation (connect,
+#: command, upload) without completing before the send fails.  Without a
+#: limit, a server that stops answering would hold a worker, and the
+#: gateway's shutdown, forever.  Generous because servers may scan a large
+#: message before accepting it, and giving up then would send it twice.
+_SMTP_TIMEOUT_SECONDS = 120
+
 # Pattern to extract domain from an email address.
 _EMAIL_DOMAIN_RE = re.compile(r"@([\w.-]+)")
 
@@ -249,7 +256,9 @@ class EmailResponder:
     def _connect(self) -> Generator[smtplib.SMTP]:
         """Open an SMTP session, upgraded to TLS and authenticated."""
         with smtplib.SMTP(
-            self.config.smtp.server, self.config.smtp.port
+            self.config.smtp.server,
+            self.config.smtp.port,
+            timeout=_SMTP_TIMEOUT_SECONDS,
         ) as server:
             server.ehlo()
             # Only use STARTTLS if the server supports it

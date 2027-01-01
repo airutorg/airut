@@ -56,6 +56,7 @@ class CompletionReason(Enum):
     CHANNEL_ERROR = "channel_error"
     INTERNAL_ERROR = "internal_error"
     COALESCED = "coalesced"
+    INTERRUPTED = "interrupted"
 
 
 class RepoStatus(Enum):

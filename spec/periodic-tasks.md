@@ -371,6 +371,13 @@ If the `AgentTask` fails (timeout, container error), an error message is
 delivered with failure details. If delivery itself fails (SMTP error), the error
 is logged without retry.
 
+A run cut off while Claude was running by the gateway stopping or crashing is
+reported to the recipient after the next start, and can be continued by replying
+(see [Interrupted Tasks](gateway-architecture.md#interrupted-tasks)). So is one
+whose result could not be delivered while the gateway was stopping. One cut off
+earlier, including during its trigger command, is dropped like a
+[missed run](#missed-schedules).
+
 ### No-Notification Case
 
 Script mode, exit 0, empty output: the conversation is deleted immediately. No
